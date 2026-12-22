@@ -6,34 +6,9 @@
 [![Precision](https://img.shields.io/badge/Weights-100%25_Raw_BF16_(Zero_Quantization)-emerald.svg)](#core-idea)
 [![VRAM](https://img.shields.io/badge/VRAM-Sub--1GB_to_8GB_Consumer_GPU-sky.svg)](#verified-benchmarks)
 
+**English** | [日本語 (Japanese Overview)](#japanese-overview)
+
 > **ConsteLLMation** runs **105.8 GiB raw unquantized BF16 `Qwen4-35B-A3B`** (40 layers × 256 experts/layer, Top-8 active, 38.2 GiB N-gram PLE tables) on a single **8 GB VRAM consumer GPU + 32 GB RAM + USB SSD** — with **zero weight quantization (0 bits dropped)**, **12/12 bit-exact lossless speculative equivalence**, a **strict `< 1,024 MiB` `nvidia-smi` VRAM mode (`sub1gb`)**, live calibrated degradation telemetry, and a **0 MiB extra VRAM** local Big Dipper (北斗七星) Web UI.
-
----
-
-## 日本語概要・クイックスタート (Japanese Overview)
-
-**ConsteLLMation** は、重み量子化を一切行わない **100% Raw BF16（ビット完全一致）** のまま、超細粒度 MoE モデル（`Qwen4-35B-A3B`、105.8 GiB）を家庭用 **8 GB VRAM GPU（または `< 1 GB VRAM` モード）＋ 32 GB RAM ＋ SSD** 上で実用速度に加速するローカル推論エンジンです。
-
-- **量子化ゼロ・ビット完全一致:** 独自の `rot_exp_only + zstd-1`（1.47× 可逆圧縮）および 4-bit-LUT (`Lut4`) CPU AVX2 カーネルにより、全エキスパート重みを **丸め誤差 0 ビット** のまま保持。`--preset lossless` では `B=1` 逐次生成と **12/12 ビット完全一致** を保証します。
-- **ハードウェア適応型プリセット:** 起動時に RAM/VRAM を自動検出し、`lossless`（100% 完全一致）/ `balanced`（実用推奨・高品質）/ `turbo50`（v5 自律カバレッジ保護ガード付き最高速）/ `sub1gb`（`nvidia-smi` 増分 `< 1,024 MiB` 厳守）を切り替えます。
-- **0 MiB 追加 VRAM のローカル Web UI（北斗七星）:** Python 標準ライブラリのみで動作する `constellmation serve` により、プリセット切替・ドメイン別事前ウォームアップ（`~5–6秒`）・リアルタイム劣化テレメトリ付きストリーミングチャットがブラウザから即座に使えます。
-
-> ※ 初回インストールは下の [1. Requirements & Installation](#1-requirements--installation) に従い、Python 3.10–3.12 仮想環境を作成して **CUDA 版 PyTorch を先にインストール**してから `pip install -e .` を実行してください（Windows で直接 `pip install -e .` を実行すると PyPI から CPU 版 PyTorch が入ります）。
-
-```bash
-# 1. 初回セットアップ（対話ウィザード + 自動プリセット）
-constellmation --interactive
-# または: python -m src.cli --interactive
-
-# 2. ローカル Web UI 起動（http://127.0.0.1:7860、追加 VRAM 0 MiB）
-constellmation serve
-# または: python -m src.web --preset balanced --warmup general
-
-# 3. ワンショット推論（例: 実用推奨 balanced / 完全一致 lossless / 1GB未満 sub1gb）
-constellmation --prompt "PythonでTTL付きLRUキャッシュを実装してください" --preset balanced --warmup code
-constellmation --prompt "17 * 23 = ?" --preset lossless
-constellmation --prompt "Explain Gated DeltaNet." --preset sub1gb
-```
 
 ---
 
@@ -254,4 +229,33 @@ ConsteLLMation is released under the **Apache License 2.0** (see [`LICENSE`](LIC
   url     = {https://github.com/Rhasegaw/ConsteLLMation},
   license = {Apache-2.0}
 }
+```
+
+---
+
+<a id="japanese-overview"></a>
+
+## 日本語概要・クイックスタート (Japanese Overview)
+
+**ConsteLLMation** は、重み量子化を一切行わない **100% Raw BF16（ビット完全一致）** のまま、超細粒度 MoE モデル（`Qwen4-35B-A3B`、105.8 GiB）を家庭用 **8 GB VRAM GPU（または `< 1 GB VRAM` モード）＋ 32 GB RAM ＋ SSD** 上で実用速度に加速するローカル推論エンジンです。
+
+- **量子化ゼロ・ビット完全一致:** 独自の `rot_exp_only + zstd-1`（1.47× 可逆圧縮）および 4-bit-LUT (`Lut4`) CPU AVX2 カーネルにより、全エキスパート重みを **丸め誤差 0 ビット** のまま保持。`--preset lossless` では `B=1` 逐次生成と **12/12 ビット完全一致** を保証します。
+- **ハードウェア適応型プリセット:** 起動時に RAM/VRAM を自動検出し、`lossless`（100% 完全一致）/ `balanced`（実用推奨・高品質）/ `turbo50`（v5 自律カバレッジ保護ガード付き最高速）/ `sub1gb`（`nvidia-smi` 増分 `< 1,024 MiB` 厳守）を切り替えます。
+- **0 MiB 追加 VRAM のローカル Web UI（北斗七星）:** Python 標準ライブラリのみで動作する `constellmation serve` により、プリセット切替・ドメイン別事前ウォームアップ（`~5–6秒`）・リアルタイム劣化テレメトリ付きストリーミングチャットがブラウザから即座に使えます。
+
+> ※ 初回インストールは上の [1. Requirements & Installation](#1-requirements--installation) に従い、Python 3.10–3.12 仮想環境を作成して **CUDA 版 PyTorch を先にインストール**してから `pip install -e .` を実行してください（Windows で直接 `pip install -e .` を実行すると PyPI から CPU 版 PyTorch が入ります）。
+
+```bash
+# 1. 初回セットアップ（対話ウィザード + 自動プリセット）
+constellmation --interactive
+# または: python -m src.cli --interactive
+
+# 2. ローカル Web UI 起動（http://127.0.0.1:7860、追加 VRAM 0 MiB）
+constellmation serve
+# または: python -m src.web --preset balanced --warmup general
+
+# 3. ワンショット推論（例: 実用推奨 balanced / 完全一致 lossless / 1GB未満 sub1gb）
+constellmation --prompt "PythonでTTL付きLRUキャッシュを実装してください" --preset balanced --warmup code
+constellmation --prompt "17 * 23 = ?" --preset lossless
+constellmation --prompt "Explain Gated DeltaNet." --preset sub1gb
 ```
