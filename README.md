@@ -18,6 +18,8 @@
 - **ハードウェア適応型プリセット:** 起動時に RAM/VRAM を自動検出し、`lossless`（100% 完全一致）/ `balanced`（実用推奨・高品質）/ `turbo50`（v5 自律カバレッジ保護ガード付き最高速）/ `sub1gb`（`nvidia-smi` 増分 `< 1,024 MiB` 厳守）を切り替えます。
 - **0 MiB 追加 VRAM のローカル Web UI（北斗七星）:** Python 標準ライブラリのみで動作する `constellmation serve` により、プリセット切替・ドメイン別事前ウォームアップ（`~5–6秒`）・リアルタイム劣化テレメトリ付きストリーミングチャットがブラウザから即座に使えます。
 
+> ※ 初回インストールは下の [1. Requirements & Installation](#1-requirements--installation) に従い、Python 3.10–3.12 仮想環境を作成して **CUDA 版 PyTorch を先にインストール**してから `pip install -e .` を実行してください（Windows で直接 `pip install -e .` を実行すると PyPI から CPU 版 PyTorch が入ります）。
+
 ```bash
 # 1. 初回セットアップ（対話ウィザード + 自動プリセット）
 constellmation --interactive
@@ -132,9 +134,25 @@ We report our negative research findings transparently from Experiments 1–4 so
 - **Python:** 3.10–3.12 with PyTorch CUDA (`torch>=2.6`), `transformers>=5.0`, `numpy`, `psutil`, `zstandard`, `ctranslate2`, `sentencepiece`.
 - **Model (Read-Only):** Raw BF16 `Qwen4-35B-A3B` checkpoint stored locally (e.g., `/path/to/Qwen4-35B-A3B`; never modified). Pass `--pack-dir /path/to/Qwen4-35B-A3B-packed` and `--translator-dir /path/to/fugumt-en-ja-ct2-int8` if using custom locations.
 
-```bash
+> **Important (Windows):** Install a **CUDA-enabled PyTorch build first** inside your virtual environment before running `pip install -e .`. Running plain `pip install -e .` on Windows resolves `torch` from default PyPI and installs **CPU-only PyTorch**.
+
+```powershell
 git clone https://github.com/Rhasegaw/ConsteLLMation.git
 cd ConsteLLMation
+
+# Step 1: Create and activate a Python 3.10–3.12 virtual environment
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+# Optional fast alternative (uv): uv venv --python 3.12 .venv
+# (with uv, activate as above and use `uv pip install` for Steps 2–3, or pass `--seed` to include `pip`)
+
+# Step 2: Install CUDA PyTorch FIRST (before `pip install -e .`)
+# RTX 50-series (Blackwell, CUDA 12.8):
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+# RTX 30/40-series (CUDA 12.6):
+# pip install torch --index-url https://download.pytorch.org/whl/cu126
+
+# Step 3: Install ConsteLLMation and remaining dependencies
 pip install -e .
 ```
 
