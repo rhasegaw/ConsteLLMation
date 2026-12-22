@@ -189,7 +189,10 @@ class TwoTierCPUExpertCache:
         self.batch_coalesce_cov = max(0.10, min(1.0, float(batch_coalesce_cov)))
         self.batch_coalesce_root_cov = max(0.10, min(1.0, float(batch_coalesce_root_cov)))
         self.boundary_protect_layers = 3
-        # Live coverage self-defense guard override (set dynamically per-pass by engine, zero overhead!)
+        # Two-stage live coverage self-defense guard (set dynamically per-pass by engine, zero overhead!)
+        # 0 = off, 1 = Stage 1 Soft Guard (disable pruning/coalescing, KEEP zero_stall=True),
+        # 2 = Stage 2 Hard Guard (force synchronous SSD fallback reads under severe collapse danger).
+        self._guard_level: int = 0
         self._guard_override_active: bool = False
         self._guard_safe_cov: float = 0.75
         self.tier1_per_layer = max(8, int(tier1_experts) // num_layers)
@@ -354,9 +357,6 @@ class TwoTierCPUExpertCache:
         """
         assert self.pack_store is not None
         while True:
-            prom_key = None
-            ssd_key = None
-            ssd_prio = 0.0
             with self._bg_lock:
                 while (not self._bg_stop) and (
                     (not self._bg_queue and not self._bg_prom_queue)
@@ -368,8 +368,8 @@ class TwoTierCPUExpertCache:
                     return
                 if self._fg_io_active > 0 or self._fg_pass_active > 0:
                     continue
+
             if self._bg_prom_queue:
-                # Promote up to 4 Tier-2 -> Tier-1 stars, then also service SSD queue (no starvation!)
                 prom_batch: list[tuple[int, int]] = []
                 with self._bg_lock:
                     while len(prom_batch) < 4 and self._bg_prom_queue and self._fg_pass_active == 0:
@@ -482,7 +482,7 @@ class TwoTierCPUExpertCache:
                     c[k] = nv
 
     def get_top_l1_candidates(
-        self, layer_idx: int, k: int, use_decode_freq: bool = True
+        self, layer_idx: int, k: int, use_decode_freq: bool = True, ram_only: bool = False
     ) -> list[int]:
         """Return deterministic top-k hottest expert IDs for GPU L1 at `layer_idx`."""
         pf = self._prefill_freq[layer_idx]
@@ -495,6 +495,19 @@ class TwoTierCPUExpertCache:
                 scores[eid] = scores.get(eid, 0.0) + 1.5 * val
         if not scores:
             return []
+        if ram_only:
+            lru = self._tier1_lru[layer_idx]
+            with self._t2_lock:
+                t2 = self._tier2_lru
+                filtered = [
+                    (eid, sc)
+                    for eid, sc in scores.items()
+                    if (eid in lru) or ((layer_idx, eid) in t2)
+                ]
+            if not filtered:
+                return []
+            filtered.sort(key=lambda kv: (-kv[1], kv[0]))
+            return [eid for eid, _ in filtered[:k]]
         ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
         return [eid for eid, _ in ranked[:k]]
 
@@ -551,10 +564,15 @@ class TwoTierCPUExpertCache:
             self._tls.cctx = cctx
         return cctx
 
-    def set_guard_override(self, active: bool, safe_cov: float = 0.75) -> None:
-        """Temporarily throttle aggressive pruning back to safe balanced Top-8 protection."""
-        self._guard_override_active = bool(active)
+    def set_guard_level(self, level: int, safe_cov: float = 0.75) -> None:
+        """Set Two-Stage self-defense guard: 0=off, 1=soft (Top-8 + zero_stall), 2=hard (Top-8 + sync SSD)."""
+        self._guard_level = max(0, min(2, int(level)))
+        self._guard_override_active = self._guard_level > 0
         self._guard_safe_cov = max(0.50, min(1.0, float(safe_cov)))
+
+    def set_guard_override(self, active: bool, safe_cov: float = 0.75) -> None:
+        """Backwards-compatible helper (True -> Stage 2 Hard Guard, False -> Off)."""
+        self.set_guard_level(2 if active else 0, safe_cov=safe_cov)
 
     def total_tier1_used(self) -> int:
         return sum(len(d) for d in self._tier1_lru)
@@ -1099,12 +1117,142 @@ class TwoTierCPUExpertCache:
             l1_scale_t = torch.from_numpy(l1_scale)
 
         by_exp: dict[int, list[tuple[int, float]]] = {}
-        apply_skip = (not is_prefill) and (self.ssd_skip_cov < 1.0 - 1e-6 or self.zero_stall_decode)
+        allow_approx = (self.ssd_skip_cov < 1.0 - 1e-6) or self.zero_stall_decode
+        apply_skip = (not is_prefill) and allow_approx
+        apply_prefill_skip = is_prefill and allow_approx
         is_boundary = (layer_idx < self.boundary_protect_layers) or (
             layer_idx >= self.num_layers - self.boundary_protect_layers
         )
 
-        if not apply_skip:
+        if apply_prefill_skip:
+            # Fast Prefill SSD Handling (active ONLY when ssd_skip_cov < 1.0 or zero_stall_decode;
+            # lossless mode NEVER enters here and stays 100% bit-exact synchronous!):
+            # Uses all Tier-1 RAM hits free, pulls cheap Tier-2 CPU-RAM hits up to 0.85-0.90,
+            # and only blocks on USB SSD when a prompt token drops below its safe coverage floor
+            # (with extra protection on boundary layers and the final prompt token!).
+            l1_scale.fill(1.0)
+            cand_eids: set[int] = set()
+            for t in range(n_tokens):
+                row_i = idx_rows[t]
+                for k in range(top_k):
+                    eid = row_i[k]
+                    if eid >= 0:
+                        cand_eids.add(eid)
+
+            lru = self._tier1_lru[layer_idx]
+            lru_contains = lru.__contains__
+            t1_is_warm = len(lru) >= min(24, max(8, self.tier1_per_layer // 2))
+
+            in_t1: set[int] = set()
+            in_t2: set[int] = set()
+            if cand_eids:
+                rem_after_t1 = []
+                for eid in cand_eids:
+                    if lru_contains(eid):
+                        in_t1.add(eid)
+                    else:
+                        rem_after_t1.append(eid)
+                if rem_after_t1:
+                    with self._t2_lock:
+                        t2_contains = self._tier2_lru.__contains__
+                        for eid in rem_after_t1:
+                            if t2_contains((layer_idx, eid)):
+                                in_t2.add(eid)
+
+            if self.zero_stall_decode:
+                if t1_is_warm:
+                    last_ssd_need = 0.85 if is_boundary else 0.72
+                    body_ssd_need = 0.78 if is_boundary else 0.55
+                else:
+                    last_ssd_need = 0.85 if is_boundary else 0.75
+                    body_ssd_need = 0.80 if is_boundary else 0.68
+            else:
+                base_c = self.ssd_skip_cov
+                last_ssd_need = max(base_c, 0.85) if is_boundary else max(base_c, 0.78)
+                body_ssd_need = max(base_c, 0.80) if is_boundary else min(base_c, 0.72)
+            last_t2_need = 0.90
+            body_t2_need = 0.88 if is_boundary else 0.85
+
+            forced_fetch: set[int] = set()
+            if len(in_t1) < len(cand_eids):
+                last_t = n_tokens - 1
+                for t in range(n_tokens):
+                    row_i = idx_rows[t]
+                    row_w = w_rows[t]
+                    cur_cov = 0.0
+                    t2_cands: list[tuple[float, int]] = []
+                    ssd_cands: list[tuple[float, int]] = []
+                    for k in range(top_k):
+                        eid = row_i[k]
+                        if eid < 0:
+                            continue
+                        w = row_w[k]
+                        if eid in in_t1 or eid in forced_fetch:
+                            cur_cov += w
+                        elif eid in in_t2:
+                            t2_cands.append((w, eid))
+                        else:
+                            ssd_cands.append((w, eid))
+                    is_last = t == last_t
+                    t2_need = last_t2_need if is_last else body_t2_need
+                    if cur_cov < t2_need:
+                        if t2_cands:
+                            t2_cands.sort(reverse=True)
+                            for w, eid in t2_cands:
+                                forced_fetch.add(eid)
+                                cur_cov += w
+                                if cur_cov >= t2_need:
+                                    break
+                        ssd_need = last_ssd_need if is_last else body_ssd_need
+                        if cur_cov < ssd_need and ssd_cands:
+                            ssd_cands.sort(reverse=True)
+                            for w, eid in ssd_cands:
+                                forced_fetch.add(eid)
+                                cur_cov += w
+                                if cur_cov >= ssd_need:
+                                    break
+
+            avail = (in_t1 | forced_fetch) if forced_fetch else in_t1
+            bg_ssd_enqueue: dict[int, float] = {}
+            bg_t2_promote: list[tuple[float, int]] = []
+            skipped_c = 0
+            for t in range(n_tokens):
+                row_i = idx_rows[t]
+                row_w = w_rows[t]
+                kept_cov = 0.0
+                for k in range(top_k):
+                    eid = row_i[k]
+                    if eid >= 0 and eid in avail:
+                        kept_cov += row_w[k]
+                scale = (1.0 / kept_cov) if (0.0 < kept_cov < 0.999999) else 1.0
+                for k in range(top_k):
+                    eid = row_i[k]
+                    if eid < 0:
+                        continue
+                    w = row_w[k]
+                    if eid in avail:
+                        lst = by_exp.get(eid)
+                        if lst is None:
+                            by_exp[eid] = [(t, w * scale)]
+                        else:
+                            lst.append((t, w * scale))
+                        if eid in in_t2:
+                            bg_t2_promote.append((w, eid))
+                    elif eid in in_t2:
+                        skipped_c += 1
+                        bg_t2_promote.append((w, eid))
+                    else:
+                        skipped_c += 1
+                        prev_w = bg_ssd_enqueue.get(eid, 0.0)
+                        if w > prev_w:
+                            bg_ssd_enqueue[eid] = w
+            self.ssd_skipped_calls += skipped_c
+            if bg_t2_promote:
+                bg_t2_promote.sort(reverse=True)
+                self._enqueue_bg_prom_queue(layer_idx, bg_t2_promote[:4])
+            if bg_ssd_enqueue:
+                self._enqueue_bg_prefetch(layer_idx, bg_ssd_enqueue)
+        elif not apply_skip:
             l1_scale.fill(1.0)
             l1_hits = 0
             nuc_pruned = 0
@@ -1126,14 +1274,17 @@ class TwoTierCPUExpertCache:
             self.gpu_l1_hits += l1_hits
             self.nucleus_pruned_calls += nuc_pruned
         else:
-            # Pillar 1+4 (v4) + v5 Self-Defense Guard:
-            # When `_guard_override_active` is True, temporarily disable zero-stall & batch coalescing
-            # and enforce safe balanced `cov=0.75` Top-8 protection (zero extra GPU sync!).
-            guard_on = self._guard_override_active
-            eff_zero_stall = False if guard_on else self.zero_stall_decode
-            eff_cov_thresh = max(self.ssd_skip_cov, self._guard_safe_cov) if guard_on else self.ssd_skip_cov
+            # Pillar 1+4 (v4) + Two-Stage Self-Defense Guard (v0.5.1):
+            # - Stage 0 (off): full turbo50 speed (nucleus + leaf coalescing + zero_stall=True).
+            # - Stage 1 Soft Guard (0.72 <= cov < 0.80 or tier1_per_layer < 58): disable nucleus &
+            #   leaf coalescing so full Top-8 routing is preserved, while KEEPING zero_stall=True!
+            # - Stage 2 Hard Guard (cov < 0.72 or cold cache): disable zero_stall to force
+            #   synchronous SSD fallback reads and prevent reasoning/coding collapse.
+            guard_lvl = self._guard_level
+            eff_zero_stall = False if guard_lvl >= 2 else self.zero_stall_decode
+            eff_cov_thresh = max(self.ssd_skip_cov, self._guard_safe_cov) if guard_lvl >= 1 else self.ssd_skip_cov
             do_coalesce = (
-                (not guard_on)
+                (guard_lvl == 0)
                 and (not is_boundary)
                 and (n_tokens > 1)
                 and (self.batch_coalesce_cov < 1.0 - 1e-6 or self.batch_coalesce_root_cov < 1.0 - 1e-6)
@@ -1226,16 +1377,20 @@ class TwoTierCPUExpertCache:
 
             cov_thresh = eff_cov_thresh
             if eff_zero_stall and t1_is_warm:
-                # Pillar 1 (v4) + v5 Floor Hardening:
-                # - Root (t=0): prefer zero-decode (GPU L1 + Tier-1); pull Tier-2 RAM if < floor+0.05;
-                #   only block synchronously on USB SSD if in-RAM coverage drops below zero_stall_floor (0.75)!
-                # - Boundary layers (L0..2, L37..39): protect root token at >= 0.85 to prevent UTF-8/digit glitches!
+                # Pillar 1 (v4) + v0.5.1 Two-Stage Guard:
+                # - Root (t=0): prefer zero-decode (GPU L1 + Tier-1); pull cheap Tier-2 RAM up to 0.82;
+                #   only block synchronously on USB SSD if in-RAM coverage drops below emergency floor
+                #   (zero_stall_floor, e.g. 0.55 interior / 0.72 boundary) — avoiding routine SSD stalls!
+                # - Stage 2 Hard Guard disables eff_zero_stall completely if rolling coverage collapses (<0.72).
                 # - Speculative draft leaves (t>=1): NEVER stall the pass on USB SSD (unless <0.05!)
                 #   and pull Tier-2 RAM only if zero-decode coverage drops below 0.15!
-                root_floor = max(self.zero_stall_floor, 0.85) if is_boundary else self.zero_stall_floor
-                root_t2_thresh = min(max(cov_thresh, root_floor), root_floor + 0.05)
-                leaf_t2_thresh = min(cov_thresh, 0.15)
-                root_ssd_thresh = root_floor if is_boundary else min(cov_thresh, self.zero_stall_floor)
+                # Under Stage 1 Soft Guard on tight RAM (tier1_per_layer < 58), raise root-only floor
+                # to 0.65 so tight-RAM Japanese/coding stays glitch-free while leaves stay zero-stall!
+                base_root_floor = max(self.zero_stall_floor, 0.65) if (guard_lvl >= 1 and self.tier1_per_layer < 58) else self.zero_stall_floor
+                root_floor = max(base_root_floor, 0.84) if is_boundary else base_root_floor
+                root_t2_thresh = max(cov_thresh, 0.86 if is_boundary else 0.82)
+                leaf_t2_thresh = min(cov_thresh, 0.30)
+                root_ssd_thresh = root_floor if is_boundary else min(cov_thresh, base_root_floor)
                 leaf_ssd_thresh = 0.05
             else:
                 root_bnd = max(cov_thresh, 0.85) if is_boundary else cov_thresh
@@ -1646,9 +1801,10 @@ class TwoTierCPUExpertCache:
             row[:8] for row in per_layer_ranked
         ]
 
-        # Default target: 70% of Tier-1 capacity, capped at 1,600 stars so warm-up finishes in ~4-8s!
+        # Default target: fill ~87% of allocated Tier-1 capacity (leaving ~13% headroom for
+        # prompt-specific stars) instead of artificially capping at 1,600!
         if max_stars is None:
-            target_total = min(int(self.tier1_cap * 0.72), 1600)
+            target_total = int(self.tier1_cap * 0.87)
         else:
             target_total = min(int(max_stars), self.tier1_cap)
         target_total = max(self.num_layers * min(8, self.tier1_per_layer), target_total)
@@ -1658,7 +1814,7 @@ class TwoTierCPUExpertCache:
 
         selected: list[tuple[int, int, float]] = []  # (layer_idx, eid, weight)
         for l in range(self.num_layers):
-            lim = min(self.tier1_per_layer, per_layer_limit + (1 if l < extra else 0))
+            lim = min(self.tier1_per_layer, len(per_layer_ranked[l]), per_layer_limit + (1 if l < extra else 0))
             eids_l = per_layer_ranked[l][:lim]
             ws_l = per_layer_weights[l][:lim]
             for eid, w in zip(eids_l, ws_l):
@@ -2061,8 +2217,10 @@ def compute_safe_cache_tiers(
     if vram_mode == "sub1gb":
         fixed_gib += 4.57
 
-    # Always leave >= 2.4 GiB free physical RAM so Windows never triggers pagefile.sys thrashing!
-    effective_budget = min(ram_budget_gb, max(fixed_gib + 2.5, avail_gib - 2.4))
+    # Keep healthy OS headroom (2.0 GiB when >=16 GiB avail, 2.4 GiB under tighter host RAM)
+    # so 17+ GiB available RAM utilizes safe Tier-1 capacity without risking Windows pagefile thrashing!
+    os_headroom = 2.0 if avail_gib >= 16.0 else 2.4
+    effective_budget = min(ram_budget_gb, max(fixed_gib + 2.5, avail_gib - os_headroom))
     usable_gib = max(2.5, effective_budget - fixed_gib)
 
     # Optimal Lut4 Constellation split (EXCLUSIVE tiers, Decode-SLRU):

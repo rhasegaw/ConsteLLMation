@@ -38,6 +38,8 @@ from typing import Any
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:64,garbage_collection_threshold:0.7")
 
+import src as _constellmation_pkg  # noqa: F401 - installs clean third-party warning filters early
+
 import numpy as np
 import psutil
 import torch
@@ -615,7 +617,7 @@ class GPUL1ExpertCache:
             self.l1_eids_cpu[l] = [-1] * self.slots_per_layer
 
     def refresh_from_cache(
-        self, expert_cache: TwoTierCPUExpertCache, use_decode_freq: bool = True
+        self, expert_cache: TwoTierCPUExpertCache, use_decode_freq: bool = True, ram_only: bool = False
     ) -> int:
         """Differentially update GPU L1 slabs with top-S hottest stars per layer (zero graph recaps!)."""
         s_cnt = self.slots_per_layer
@@ -623,7 +625,9 @@ class GPUL1ExpertCache:
             return 0
         loaded = 0
         for l in range(self.num_layers):
-            desired = expert_cache.get_top_l1_candidates(l, s_cnt, use_decode_freq=use_decode_freq)
+            desired = expert_cache.get_top_l1_candidates(
+                l, s_cnt, use_decode_freq=use_decode_freq, ram_only=ram_only
+            )
             if not desired:
                 continue
             cur = self.l1_eids_cpu[l]
@@ -977,15 +981,25 @@ class Qwen4HybridEngine:
         self._shared_tree_S: torch.Tensor | None = None
         self._shared_replay: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
-        # v5 Live Coverage Self-Defense Guard (zero GPU sync; protects turbo50 under RAM contention / cold starts!)
+        # v0.5.1 Two-Stage Live Coverage Self-Defense Guard (zero GPU sync):
+        #   - Stage 1 Soft Guard (0.72 <= cov < 0.80 or tier1_per_layer < 58): disable nucleus &
+        #     leaf coalescing so full Top-8 routing is preserved, while KEEPING zero_stall=True!
+        #   - Stage 2 Hard Guard (cov < 0.72 or cold Tier-1): force synchronous SSD fallback reads
+        #     to protect reasoning/coding fidelity under severe RAM starvation.
         self.cov_guard_enabled: bool = True
-        self._guard_low_thresh: float = 0.80
-        self._guard_high_thresh: float = 0.84
+        self._guard_soft_low: float = 0.80
+        self._guard_soft_high: float = 0.84
+        self._guard_hard_low: float = 0.72
+        self._guard_hard_high: float = 0.76
         self._guard_min_t1_per_layer: int = 58
+        self._guard_level: int = 0
+        self._guard_pass_level: int = 0
         self._guard_active: bool = False
         self._guard_reason: str = ""
-        self._guard_rolling_cov: float = 0.78
+        self._guard_rolling_cov: float = 0.82
         self._guard_turn_pass_idx: int = 0
+        self._guard_soft_passes: int = 0
+        self._guard_hard_passes: int = 0
         self._guard_engaged_passes: int = 0
         self._guard_total_passes: int = 0
         self._guard_pass_override: bool = False
@@ -1076,7 +1090,9 @@ class Qwen4HybridEngine:
         )
         gpu_l1_loaded = 0
         if self.gpu_l1 is not None and stats.get("profile") != "off":
-            gpu_l1_loaded = self.gpu_l1.refresh_from_cache(self.expert_cache, use_decode_freq=False)
+            gpu_l1_loaded = self.gpu_l1.refresh_from_cache(
+                self.expert_cache, use_decode_freq=False, ram_only=True
+            )
             if torch.cuda.is_available():
                 torch.cuda.synchronize(self.device)
         total_s = time.perf_counter() - t0
@@ -1089,6 +1105,114 @@ class Qwen4HybridEngine:
 
     def save_session_constellation(self, path: Path | str | None = None) -> Path | None:
         return self.expert_cache.save_session_constellation(path=path)
+
+    @torch.inference_mode()
+    def warmup_cuda_graphs(self, mtp=None, tree_k: int | str = 8) -> float:
+        """Silently pre-capture 40L (+ optional MTP) CUDA Graphs at startup and reset KV/DeltaNet state."""
+        if not self.use_cuda_graphs:
+            return 0.0
+        t0 = time.perf_counter()
+        if self._default_state is None:
+            self._default_state = Qwen4StateCache(self.config, self.device)
+        state = self._default_state
+        state.reset()
+        state.ensure_all_states_initialized(min_kv_cap=1024)
+
+        if isinstance(tree_k, str) and tree_k.strip().lower() == "auto":
+            k_target = 12 if (mtp is not None and getattr(mtp, "gpu_mtp_slots", 0) > 0) else 8
+        else:
+            k_target = int(tree_k)
+        n_target = 1 + max(0, k_target)
+        max_cg_n = 17 if self.vram_mode == "sub1gb" else _CG_BUCKETS[-1]
+        n_pad = max_cg_n
+        for cand in _CG_BUCKETS:
+            if cand >= min(n_target, max_cg_n):
+                n_pad = cand
+                break
+
+        fast_linear = (self.ssd_skip_cov < 1.0 - 1e-6) or self.zero_stall_decode
+        dummy_e = torch.empty((1, 1, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+        pos3 = torch.zeros((3, 1, 1), dtype=torch.long, device=self.device)
+        rotary_dim = int(self.rotary_emb(dummy_e, pos3)[0].shape[-1])
+        del dummy_e, pos3
+
+        self._get_or_capture_graph_bundle(
+            state,
+            n_pad=n_pad,
+            rotary_dim=rotary_dim,
+            fast_linear=fast_linear,
+            linear_chain=False,
+        )
+        # Warm up eager prefill kernels (DeltaNet chunk rule, PLE conv1d, SDPA, lm_head) silently
+        # with a 2-token dummy prefill (zero SSD reads via temporary cov=0 if non-lossless or cached)
+        # so Turn 1 never pays first-call PyTorch/cuBLAS JIT latency!
+        saved_cov = self.expert_cache.ssd_skip_cov
+        saved_zs = self.expert_cache.zero_stall_decode
+        saved_fl = self.expert_cache.zero_stall_floor
+        saved_pf = [dict(d) for d in self.expert_cache._prefill_freq]
+        saved_df = [dict(d) for d in self.expert_cache._decode_freq]
+        saved_ac = [dict(d) for d in self.expert_cache._access_counts]
+        try:
+            self.expert_cache.ssd_skip_cov = 0.0
+            self.expert_cache.zero_stall_decode = True
+            self.expert_cache.zero_stall_floor = 0.0
+            dummy_ids = torch.tensor([[self.ple_eos_id, self.ple_eos_id]], dtype=torch.long)
+            embeds = self.embed_ids(dummy_ids)
+            pos_ids = torch.arange(0, 2, dtype=torch.long, device=self.device)
+            pos3 = pos_ids.view(1, 1, -1).expand(3, 1, -1)
+            pos_emb = self.rotary_emb(embeds, pos3)
+            h_init = embeds.repeat(1, 1, self.hc_count)
+            h39_w = self._run_all_40_layers(
+                h_init, pos_emb, [self.ple_eos_id, self.ple_eos_id], [-1, 0], [0, 1],
+                tree_attn_mask=None, state=state, is_prefill=True,
+            )
+            mixed_w = _gated_residual(
+                h39_w[:, -1:, :],
+                self.final_hc["hc_norm"],
+                self.final_hc["down"],
+                self.final_hc["up"],
+                None,
+                self.hc_count,
+                self.hidden_size,
+                self.eps,
+            )
+            _ = self.compute_lm_head(mixed_w)
+            if mtp is not None:
+                mtp.sync_kv_only(
+                    h39_w[:, :-1, :],
+                    dummy_ids[:, 1:],
+                    torch.tensor([[0]], dtype=torch.long, device=self.device),
+                    kv_cache=mtp._mtp_kv,
+                    kv_write_pos=0,
+                )
+        finally:
+            self.expert_cache.ssd_skip_cov = saved_cov
+            self.expert_cache.zero_stall_decode = saved_zs
+            self.expert_cache.zero_stall_floor = saved_fl
+            self.expert_cache._prefill_freq = saved_pf
+            self.expert_cache._decode_freq = saved_df
+            self.expert_cache._access_counts = saved_ac
+
+        state.reset()
+        for kt in state.k_caches.values():
+            kt.zero_()
+        for vt in state.v_caches.values():
+            vt.zero_()
+
+        if mtp is not None and getattr(mtp, "can_graph_step", False):
+            mtp._mtp_kv.reset()
+            mtp._mtp_kv.ensure(1024)
+            for mtp_n in (1, 2, 3):
+                mtp._get_or_capture_mtp_graph(mtp_n, mtp._mtp_kv, rotary_dim=rotary_dim)
+            mtp._mtp_kv.reset()
+            if mtp._mtp_kv.k is not None:
+                mtp._mtp_kv.k.zero_()
+            if mtp._mtp_kv.v is not None:
+                mtp._mtp_kv.v.zero_()
+
+        self.reset_timing()
+        torch.cuda.synchronize(self.device)
+        return time.perf_counter() - t0
 
     def invalidate_cuda_graphs(self) -> None:
         self._cg_bundles.clear()
@@ -1237,71 +1361,127 @@ class Qwen4HybridEngine:
             or self.batch_coalesce_cov < 1.0 - 1e-6
         )
 
-    def _begin_decode_pass_guard(self) -> tuple[float, int]:
-        """Decide whether the live coverage self-defense guard engages for this decode pass (0 GPU sync!)."""
+    def _begin_decode_pass_guard(self) -> tuple[float, int, float, int]:
+        """Decide Two-Stage live coverage self-defense guard level for this decode pass (0 GPU sync!)."""
         ec = self.expert_cache
         prev_sum = ec.total_cov_sum
         prev_tok = ec.total_cov_tokens
+        prev_rsum = ec.total_root_cov_sum
+        prev_rtok = ec.total_root_cov_tokens
         if (not self.cov_guard_enabled) or (not self.has_aggressive_pruning):
+            self._guard_pass_level = 0
             self._guard_pass_override = False
-            ec.set_guard_override(False)
-            return prev_sum, prev_tok
+            ec.set_guard_level(0)
+            return prev_sum, prev_tok, prev_rsum, prev_rtok
 
         t1_pl = ec.tier1_per_layer
         ram_tight = t1_pl < self._guard_min_t1_per_layer
         cold_turn = self._guard_turn_pass_idx == 0
         t1_cold = ec.total_tier1_used() < (self.num_layers * min(24, max(8, t1_pl // 2)))
 
-        if ram_tight:
-            engage = True
-            self._guard_active = True
-            self._guard_reason = f"ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
-        elif cold_turn or t1_cold:
-            engage = True
-            if not self._guard_reason:
-                self._guard_reason = "cold_start"
+        if t1_cold:
+            level = 2
+            self._guard_reason = "hard:cold_cache"
         else:
-            engage = self._guard_active
+            level = self._guard_level
+            if ram_tight and level < 1:
+                level = 1
+                self._guard_level = 1
+                self._guard_reason = f"soft:ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
+            elif cold_turn and level == 0:
+                # Probe pass 0 with Stage 1 Soft Guard (Full Top-8, zero_stall=True -> no USB SSD stall!)
+                level = 1
+                if not self._guard_reason:
+                    self._guard_reason = "soft:turn_probe"
 
-        self._guard_pass_override = engage
-        ec.set_guard_override(engage, safe_cov=0.75)
+        self._guard_pass_level = level
+        self._guard_pass_override = level >= 1
+        self._guard_active = self._guard_level >= 1
+        ec.set_guard_level(level, safe_cov=0.75)
         self._guard_total_passes += 1
-        if engage:
+        if level == 1:
+            self._guard_soft_passes += 1
             self._guard_engaged_passes += 1
-        return prev_sum, prev_tok
+        elif level >= 2:
+            self._guard_hard_passes += 1
+            self._guard_engaged_passes += 1
+        return prev_sum, prev_tok, prev_rsum, prev_rtok
 
-    def _end_decode_pass_guard(self, prev_sum: float, prev_tok: int) -> None:
-        """Update fast rolling coverage EMA after a decode pass and adjust hysteresis (0 GPU sync!)."""
+    def _end_decode_pass_guard(
+        self, prev_sum: float, prev_tok: int, prev_rsum: float, prev_rtok: int
+    ) -> None:
+        """Update fast rolling coverage EMA after a decode pass and manage Two-Stage hysteresis (0 GPU sync!).
+
+        Uses `root_cov` (committed root token coverage) to detect TRUE Stage 2 collapse danger (< 0.72),
+        and `tok_cov` (full tree coverage) for Stage 1 Soft Guard (0.72 <= cov < 0.80) so un-fetched
+        speculative draft leaves never trigger false Hard Guard USB SSD stalls!
+        """
         if (not self.cov_guard_enabled) or (not self.has_aggressive_pruning):
             return
         ec = self.expert_cache
         d_tok = ec.total_cov_tokens - prev_tok
+        d_rtok = ec.total_root_cov_tokens - prev_rtok
         if d_tok > 0:
-            pass_cov = (ec.total_cov_sum - prev_sum) / d_tok
+            pass_tok_cov = (ec.total_cov_sum - prev_sum) / d_tok
+            pass_root_cov = (ec.total_root_cov_sum - prev_rsum) / d_rtok if d_rtok > 0 else pass_tok_cov
+            # Effective pass coverage blends committed root & speculative tree evenly so un-fetched
+            # draft leaves do not falsely trap the guard, while root_cov directly catches collapse!
+            pass_eff_cov = 0.5 * pass_root_cov + 0.5 * pass_tok_cov
             if self._guard_turn_pass_idx == 0:
-                self._guard_rolling_cov = pass_cov
+                self._guard_rolling_cov = pass_eff_cov
             else:
-                self._guard_rolling_cov = 0.35 * pass_cov + 0.65 * self._guard_rolling_cov
+                self._guard_rolling_cov = 0.35 * pass_eff_cov + 0.65 * self._guard_rolling_cov
 
             t1_pl = ec.tier1_per_layer
-            if t1_pl < self._guard_min_t1_per_layer:
-                self._guard_active = True
-                self._guard_reason = f"ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
-            elif not self._guard_active:
-                if self._guard_rolling_cov < self._guard_low_thresh or pass_cov < 0.76:
-                    self._guard_active = True
-                    self._guard_reason = f"cov={self._guard_rolling_cov:.2f}<{self._guard_low_thresh:.2f}"
-            else:
-                if self._guard_rolling_cov >= self._guard_high_thresh and pass_cov >= self._guard_high_thresh:
-                    self._guard_active = False
+            ram_tight = t1_pl < self._guard_min_t1_per_layer
+
+            # Stage 2 Hard Guard: TRUE collapse danger (rolling cov < 0.72 or severe single-pass root drop < 0.65)
+            # -> forces synchronous SSD fallback reads to protect reasoning/coding fidelity!
+            if self._guard_rolling_cov < self._guard_hard_low or pass_root_cov < 0.65:
+                self._guard_level = 2
+                self._guard_reason = f"hard:cov={self._guard_rolling_cov:.2f}<{self._guard_hard_low:.2f}"
+            elif self._guard_level >= 2:
+                # Hysteresis recovery out of Stage 2 Hard Guard
+                if self._guard_rolling_cov >= self._guard_hard_high and pass_root_cov >= self._guard_hard_high:
+                    if (not ram_tight) and self._guard_rolling_cov >= self._guard_soft_high and pass_eff_cov >= 0.82:
+                        self._guard_level = 0
+                        self._guard_reason = ""
+                    else:
+                        self._guard_level = 1
+                        self._guard_reason = (
+                            f"soft:ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
+                            if ram_tight
+                            else f"soft:cov={self._guard_rolling_cov:.2f}"
+                        )
+            elif self._guard_level == 1:
+                if (not ram_tight) and self._guard_rolling_cov >= self._guard_soft_high and pass_eff_cov >= 0.82:
+                    self._guard_level = 0
                     self._guard_reason = ""
+                elif ram_tight:
+                    self._guard_reason = f"soft:ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
+                elif self._guard_rolling_cov < self._guard_soft_low:
+                    self._guard_reason = f"soft:cov={self._guard_rolling_cov:.2f}<{self._guard_soft_low:.2f}"
+            else:
+                if ram_tight:
+                    self._guard_level = 1
+                    self._guard_reason = f"soft:ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
+                elif self._guard_rolling_cov < self._guard_soft_low or pass_eff_cov < 0.76:
+                    self._guard_level = 1
+                    self._guard_reason = f"soft:cov={self._guard_rolling_cov:.2f}<{self._guard_soft_low:.2f}"
+            self._guard_active = self._guard_level >= 1
         self._guard_turn_pass_idx += 1
 
     def get_guard_stats(self) -> dict[str, Any]:
+        lvl = max(self._guard_level, self._guard_pass_level)
+        stage_name = "hard" if lvl >= 2 else ("soft" if lvl == 1 else "off")
         return {
             "enabled": bool(self.cov_guard_enabled and self.has_aggressive_pruning),
             "active": bool(self._guard_active or self._guard_pass_override),
+            "stage": int(lvl),
+            "stage_name": stage_name,
             "engaged_passes": int(self._guard_engaged_passes),
+            "soft_passes": int(self._guard_soft_passes),
+            "hard_passes": int(self._guard_hard_passes),
             "total_passes": int(self._guard_total_passes),
             "engaged_rate": round(self._guard_engaged_passes / max(1, self._guard_total_passes), 4),
             "rolling_cov": round(self._guard_rolling_cov, 4),
@@ -1317,17 +1497,22 @@ class Qwen4HybridEngine:
         self.t_ple_io_s = 0.0
         self.n_forward_passes = 0
         self._guard_turn_pass_idx = 0
+        self._guard_soft_passes = 0
+        self._guard_hard_passes = 0
         self._guard_engaged_passes = 0
         self._guard_total_passes = 0
+        self._guard_pass_level = 0
         self._guard_pass_override = False
-        self._guard_rolling_cov = 0.78
+        self._guard_rolling_cov = 0.82
         if self.expert_cache.tier1_per_layer < self._guard_min_t1_per_layer and self.has_aggressive_pruning:
+            self._guard_level = 1
             self._guard_active = True
-            self._guard_reason = f"ram_t1={self.expert_cache.tier1_per_layer}<{self._guard_min_t1_per_layer}"
+            self._guard_reason = f"soft:ram_t1={self.expert_cache.tier1_per_layer}<{self._guard_min_t1_per_layer}"
         else:
+            self._guard_level = 0
             self._guard_active = False
             self._guard_reason = ""
-        self.expert_cache.set_guard_override(False)
+        self.expert_cache.set_guard_level(0)
         self.expert_cache.reset_stats()
 
     def get_vram_telemetry(self) -> dict[str, Any]:
@@ -2731,8 +2916,9 @@ class Qwen4HybridEngine:
         if self.vram_mode == "sub1gb" and state.past_len == 0:
             # Inter-turn allocator defragmentation (never mid-pass!) keeps nvidia-smi delta strictly < 1,024 MiB
             torch.cuda.empty_cache()
-        # In sub1gb mode, pre-size KV to 1024 upfront (+20 MiB) so 448+ tok generations never recapture CUDA graphs!
-        base_kv = 1024 if self.vram_mode == "sub1gb" else 512
+        # Pre-size KV to 1024 upfront (+10-20 MiB) so startup-captured CUDA Graphs are reused cleanly
+        # across Turn 1+ without mid-chat recapture!
+        base_kv = 1024
         state.ensure_all_states_initialized(min_kv_cap=max(base_kv, state.past_len + int(input_ids.shape[1]) + 32))
 
         self.expert_cache.reset_prefill_freq()
@@ -2771,7 +2957,10 @@ class Qwen4HybridEngine:
         # so B=1, linear, and tree runs on the same prompt share 100% identical L1 sets!
         if self.gpu_l1 is not None:
             use_dec_freq = (self.ssd_skip_cov < (1.0 - 1e-6)) or self.zero_stall_decode
-            self.gpu_l1.refresh_from_cache(self.expert_cache, use_decode_freq=use_dec_freq)
+            # Never block fast prefill on serial USB SSD reads to fill GPU L1!
+            self.gpu_l1.refresh_from_cache(
+                self.expert_cache, use_decode_freq=use_dec_freq, ram_only=use_dec_freq
+            )
 
         mixed_last = _gated_residual(
             h39[:, -1:, :],
@@ -2805,7 +2994,7 @@ class Qwen4HybridEngine:
         ids_t = torch.tensor([token_ids], dtype=torch.long)
         embeds = self.embed_ids(ids_t)
 
-        prev_cov_sum, prev_cov_tok = self._begin_decode_pass_guard()
+        prev_cov_sum, prev_cov_tok, prev_rcov_sum, prev_rcov_tok = self._begin_decode_pass_guard()
         # Pillar 2: Use Split Per-Layer CUDA Graphs for tree sizes <= max_cg_n (25 resident, 17 sub1gb)!
         max_cg_n = 17 if self.vram_mode == "sub1gb" else _CG_BUCKETS[-1]
         if self.use_cuda_graphs and n <= max_cg_n:
@@ -2851,7 +3040,7 @@ class Qwen4HybridEngine:
                 state=state,
                 is_prefill=False,
             )
-        self._end_decode_pass_guard(prev_cov_sum, prev_cov_tok)
+        self._end_decode_pass_guard(prev_cov_sum, prev_cov_tok, prev_rcov_sum, prev_rcov_tok)
 
         mixed = _gated_residual(
             h39,

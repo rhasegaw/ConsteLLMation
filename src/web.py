@@ -32,6 +32,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import src as _constellmation_pkg  # noqa: F401 - installs clean third-party warning filters early
+
 from src.cli import (
     IncrementalTokenDecoder,
     apply_live_preset,
@@ -47,6 +49,7 @@ from src.translator import (
     EN2JA_SYSTEM_PROMPT,
     EN2JA_USER_SUFFIX,
     StreamingEN2JATranslator,
+    normalize_lang_mode,
     resolve_lang_mode,
 )
 
@@ -55,29 +58,29 @@ INDEX_HTML_PATH = STATIC_DIR / "index.html"
 
 PRESETS_META: list[dict[str, str]] = [
     {
-        "id": "auto",
-        "label": "Auto",
-        "description": "Adapts to host RAM/VRAM (balanced on 8 GB / 32 GB, lossless on >=56 GB RAM, sub1gb on <6.5 GB VRAM).",
-    },
-    {
         "id": "balanced",
-        "label": "Balanced",
+        "label": "Balanced — Recommended (Fast & accurate)",
         "description": "Recommended daily driver: full Top-8 exact-512 neurons with safe cov=0.75 (~5x faster than lossless).",
     },
     {
         "id": "turbo50",
-        "label": "Turbo50",
-        "description": "Max throughput with zero-stall async decode + v5 live coverage self-defense guard (exact-512).",
+        "label": "Turbo — Max speed (2-stage auto-guard)",
+        "description": "Max speed with zero-stall async decode + Two-Stage Auto-Guard (Stage 1 Soft keeps zero-stall; Stage 2 Hard prevents collapse).",
     },
     {
         "id": "lossless",
-        "label": "Lossless",
+        "label": "Lossless — 100% bit-exact BF16",
         "description": "100% bit-exact raw BF16 greedy output (cov=1.0, Full Top-8, KL=0.00, 0.0% degradation).",
     },
     {
         "id": "sub1gb",
-        "label": "Sub-1GB",
+        "label": "Sub-1GB VRAM — <1 GB GPU mode",
         "description": "Strict <1,024 MiB VRAM layer-streaming mode for tight GPUs (requires startup in sub1gb for VRAM mode).",
+    },
+    {
+        "id": "auto",
+        "label": "Auto — Match this PC",
+        "description": "Matches host RAM/VRAM automatically (balanced on 8 GB / 32 GB, lossless on >=56 GB RAM, sub1gb on <6.5 GB VRAM).",
     },
 ]
 
@@ -159,7 +162,7 @@ class WebEngineController:
         )
         return {
             "name": "ConsteLLMation",
-            "version": "0.5.0",
+            "version": "0.5.1",
             "model": "Qwen4-35B-A3B (Raw BF16 · Zero Quantization)",
             "state": self.state,
             "preset": {
@@ -234,14 +237,13 @@ class WebEngineController:
 
             lang_mode = payload.get("lang_mode")
             if lang_mode is not None:
-                lm = str(lang_mode).strip().lower()
-                if lm not in ("auto", "native", "en2ja"):
-                    raise ValueError(f"Unknown lang_mode: {lang_mode!r}")
+                lm = normalize_lang_mode(str(lang_mode))
                 self.cfg["lang_mode"] = lm
-                if lm in ("auto", "en2ja"):
+                # Lazy-load fugumt-en-ja ONLY when translation actually triggers (or forced en2ja)!
+                if lm == "en2ja":
                     tr = self._ensure_translator()
-                    if tr is None and lm == "en2ja":
-                        notes.append("CPU EN->JA translator not found; falling back to native output.")
+                    if tr is None:
+                        notes.append("CPU EN->JA translator not found; falling back to Direct (native) output.")
 
             max_tok = payload.get("max_new_tokens")
             if max_tok is not None:
@@ -699,7 +701,7 @@ def build_web_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Initial hardware-adaptive accelerator preset",
     )
-    p.add_argument("--lang-mode", choices=["auto", "en2ja", "native"], default=None)
+    p.add_argument("--lang-mode", choices=["native", "direct", "auto", "en2ja"], default=None)
     p.add_argument(
         "--warmup",
         choices=["off", "general", "code", "math", "jp", "last"],
@@ -735,15 +737,9 @@ def build_web_arg_parser() -> argparse.ArgumentParser:
 def build_controller_from_args(args: argparse.Namespace) -> WebEngineController:
     resolved_preset, cfg, hw = apply_preset_overrides(args)
     need_mtp = cfg["spec_mode"] != "off"
-    need_translator = cfg["lang_mode"] in ("auto", "en2ja")
 
+    # Lazy-load fugumt-en-ja ONLY when auto/en2ja actually triggers translation!
     translator_backend: CPUTranslatorBackend | None = None
-    if need_translator:
-        try:
-            translator_backend = CPUTranslatorBackend(model_dir=args.translator_dir, intra_threads=2)
-            print(f"[Web] Loaded CPU EN->JA translator: {translator_backend.model_name} (0 MiB GPU VRAM)", flush=True)
-        except FileNotFoundError as e:
-            print(f"[Web] Warning: {e} Falling back to native mode.", file=sys.stderr, flush=True)
 
     engine = Qwen4HybridEngine(
         pack_dir=args.pack_dir,
@@ -762,7 +758,7 @@ def build_controller_from_args(args: argparse.Namespace) -> WebEngineController:
         use_cuda_graphs=(not args.no_cuda_graphs),
         gpu_l1_slots=cfg["gpu_l1_slots"],
         include_mtp_ram=need_mtp,
-        reserve_translator_gb=0.15 if translator_backend is not None else 0.0,
+        reserve_translator_gb=0.15 if cfg["lang_mode"] in ("auto", "en2ja") else 0.0,
     )
     mtp = (
         Qwen4MTPDrafter(
@@ -800,6 +796,12 @@ def build_controller_from_args(args: argparse.Namespace) -> WebEngineController:
             f"in {w_stats['total_elapsed_s']:.2f}s ({w_stats['throughput_mb_s']:,.0f} MB/s)",
             flush=True,
         )
+
+    # Pre-capture 40L + MTP CUDA Graphs silently before accepting HTTP requests so Turn 1 never stalls!
+    if engine.use_cuda_graphs:
+        cg_s = engine.warmup_cuda_graphs(mtp=mtp, tree_k=(0 if not need_mtp else controller.tree_k))
+        if cg_s > 0.0:
+            print(f"[Web] Pre-captured CUDA Graphs in {cg_s:.2f}s (Turn 1 ready!)", flush=True)
 
     return controller
 

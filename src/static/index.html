@@ -640,7 +640,7 @@
         </svg>
       </div>
       <div class="brand-text">
-        <h1>ConsteLLMation <span class="brand-tag">Raw BF16 · 0-Quant</span></h1>
+        <h1>ConsteLLMation <span class="brand-tag">v0.5.1 · Raw BF16 · 0-Quant</span></h1>
         <div class="brand-sub" id="brandSub">Qwen4-35B-A3B · 0 MiB extra Web UI VRAM</div>
       </div>
     </div>
@@ -659,20 +659,20 @@
       <div class="ctrl">
         <label for="presetSel">Preset</label>
         <select id="presetSel">
-          <option value="auto">auto</option>
-          <option value="balanced">balanced</option>
-          <option value="turbo50">turbo50</option>
-          <option value="lossless">lossless</option>
-          <option value="sub1gb">sub1gb</option>
+          <option value="balanced">Balanced — Recommended (Fast &amp; accurate)</option>
+          <option value="turbo50">Turbo — Max speed (2-stage auto-guard)</option>
+          <option value="lossless">Lossless — 100% bit-exact BF16</option>
+          <option value="sub1gb">Sub-1GB VRAM — &lt;1 GB GPU mode</option>
+          <option value="auto">Auto — Match this PC</option>
         </select>
       </div>
 
       <div class="ctrl">
-        <label for="langSel">Language</label>
+        <label for="langSel">Output</label>
         <select id="langSel">
-          <option value="auto">auto</option>
-          <option value="native">native</option>
-          <option value="en2ja">en2ja</option>
+          <option value="native" selected>Direct (EN/JP — No Translation)</option>
+          <option value="auto">Auto (EN direct / JP tech → fast EN→JA)</option>
+          <option value="en2ja">Force EN → JA Translate</option>
         </select>
       </div>
 
@@ -683,7 +683,7 @@
 
       <div class="divider-v"></div>
 
-      <div class="ctrl">
+      <div class="ctrl" title="Pre-loads hot experts into RAM (~5-8s) so Turn 1 starts fast">
         <label for="warmupSel">Warm-Up</label>
         <select id="warmupSel">
           <option value="general">general</option>
@@ -700,7 +700,7 @@
       <span id="presetDesc">Loading hardware-adaptive preset…</span>
       <div class="warmup-status" id="warmupStatus">
         <span class="warmup-track" id="warmupTrack"><span class="warmup-fill" id="warmupFill"></span></span>
-        <span id="warmupText"></span>
+        <span id="warmupText" style="color:var(--text-dim)">Warm-Up pre-loads hot experts into RAM (~5-8s) so Turn 1 starts fast.</span>
       </div>
     </div>
   </section>
@@ -1163,9 +1163,16 @@
 
     const g = t.guard || {};
     const guardOn = (g.engaged_passes || 0) > 0;
+    const gSoft = g.soft_passes || 0;
+    const gHard = g.hard_passes || 0;
+    const guardLabel = gHard > 0 && gSoft > 0
+      ? `guard=SOFT(${gSoft})+HARD(${gHard})/${g.total_passes}`
+      : gHard > 0
+        ? `guard=HARD (${gHard}/${g.total_passes})`
+        : `guard=SOFT (${g.engaged_passes}/${g.total_passes})`;
     const guardHtml = g.enabled
       ? (guardOn
-          ? `<span class="badge badge-guard-on">guard=ON (${g.engaged_passes}/${g.total_passes})</span>`
+          ? `<span class="badge badge-guard-on">${guardLabel}</span>`
           : `<span class="badge badge-guard-off">guard=OFF</span>`)
       : `<span class="badge badge-guard-off">guard=OFF</span>`;
 

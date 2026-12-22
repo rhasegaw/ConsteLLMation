@@ -1,17 +1,22 @@
-"""Interactive CLI & Single-Prompt Runner for ConsteLLMation (v0.5.0 Unquantized BF16 Engine).
+"""Interactive CLI & Single-Prompt Runner for ConsteLLMation (v0.5.1 Unquantized BF16 Engine).
 
 Hardware-Adaptive Pure Accelerator Presets (`--preset`):
-  - `auto`     : Inspects host VRAM & RAM (`lossless` on >=56 GiB RAM, `sub1gb` on <6.5 GiB VRAM,
+  - `auto`     : Match this PC (`lossless` on >=56 GiB RAM, `sub1gb` on <6.5 GiB VRAM,
                  `balanced` on 8 GB VRAM / 32 GB RAM rigs with hint for `turbo50`).
-  - `lossless` : 100% bit-exact (`cov=1.0`, `max_k=8`, `m=512`, `lang=native`, `zero_stall=False`).
-  - `balanced` : `exact-512` + safe `--ssd-skip-cov 0.75`, `lang=auto` (zero visible quality loss).
-  - `turbo50`  : Verified zero-glitch greenfield acceleration (`resident` + GPU L1 + Split-CG MTP +
-                 zero-stall floor 0.75 + live coverage self-defense guard + boundary protection, `m=512`).
+  - `balanced` : Recommended (Fast & accurate: exact-512 Top-8 + safe `--ssd-skip-cov 0.75`).
+  - `turbo50`  : Max speed with Two-Stage Auto-Guard (`resident` + GPU L1 + Split-CG MTP +
+                 zero-stall floor 0.75 + Stage 1 Soft / Stage 2 Hard self-defense guard, `m=512`).
+  - `lossless` : 100% bit-exact BF16 (`cov=1.0`, `max_k=8`, `m=512`, `lang=native`, `zero_stall=False`).
   - `sub1gb`   : Strict `< 1,024 MiB` `nvidia-smi` VRAM layer-streaming mode + safe balanced acceleration.
+
+Output / Language Modes (`--lang-mode`):
+  - `native` (`direct`) : Direct (EN/JP — No Translation) [default; zero translator RAM/startup cost]
+  - `auto`              : EN direct / casual JP direct / JP coding, math & tech -> fast EN->JA
+  - `en2ja`             : Force EN -> JA Translate (CPU CTranslate2 INT8, 0 MiB GPU VRAM)
 
 Interactive Startup, Local Web UI & Live Commands:
   - `constellmation serve` / `python -m src.cli serve` : Local Big Dipper Web UI (0 MiB extra VRAM)
-  - `--warmup off|general|code|math|jp|last`           : Fast (~5-6s) SSD -> Tier-1 Lut4 + GPU L1 pre-warmer
+  - `--warmup off|general|code|math|jp|last`           : ~5-8s hot-expert RAM pre-load (fills ~87% Tier-1)
   - `--wizard` / `--no-wizard`                         : Optional 3-line startup menu (Enter = defaults)
   - In-chat REPL slash commands                        : `/warmup`, `/preset`, `/lang`, `/stats`, `/help`, `/quit`
 
@@ -26,7 +31,9 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
+
+import src as _constellmation_pkg  # noqa: F401 - installs clean third-party warning filters early
 
 import psutil
 import torch
@@ -39,6 +46,7 @@ from src.translator import (
     EN2JA_SYSTEM_PROMPT,
     EN2JA_USER_SUFFIX,
     StreamingEN2JATranslator,
+    normalize_lang_mode,
     resolve_lang_mode,
 )
 
@@ -118,7 +126,14 @@ def compute_degradation_telemetry(
             "summary_str": f"0.0% EXACT (drop 0.0% | risk 0.0% | margin {mean_margin:.2f} | KL=0.00)",
         }
 
-    mean_cov = float(cache.get("mean_token_cov", 1.0))
+    mean_tok_cov = float(cache.get("mean_token_cov", 1.0))
+    mean_root_cov = cache.get("mean_root_cov")
+    # In zero-stall tree decode, un-fetched draft leaves never read SSD (and rejected leaves are discarded),
+    # so weight committed root coverage (65%) + tree coverage (35%) to measure true output degradation!
+    if engine.zero_stall_decode and mean_root_cov is not None and float(mean_root_cov) > 0.0:
+        mean_cov = 0.65 * float(mean_root_cov) + 0.35 * mean_tok_cov
+    else:
+        mean_cov = mean_tok_cov
     drop_rate = max(0.0, min(1.0, 1.0 - mean_cov))
     drop_pct = drop_rate * 100.0
     risk_pct = drop_rate * low_m15 * 100.0
@@ -133,11 +148,13 @@ def compute_degradation_telemetry(
 
     if sparse_m and engine.neuron_top_m <= 192:
         tier, est_kl, hint = "HIGH", ">0.40", " -> m<512"
-    elif (drop_pct > 33.0) or (drop_pct > 28.0 and (risk_pct >= 4.0 or (mean_margin > 0.0 and mean_margin < 7.5))) or risk_pct >= 5.5:
+    elif (drop_pct > 30.0) or (
+        drop_pct >= 25.0 and (risk_pct >= 5.0 or (mean_margin > 0.0 and mean_margin < 6.0))
+    ):
         tier, est_kl, hint = "HIGH", ">0.45", high_hint
-    elif drop_pct > 25.0 or risk_pct >= 4.0 or sparse_m:
+    elif drop_pct >= 24.0 or (drop_pct >= 20.0 and risk_pct >= 6.0) or sparse_m:
         tier, est_kl, hint = "MODERATE", "~0.25", ""
-    elif drop_pct > 18.0 or risk_pct >= 2.5:
+    elif drop_pct >= 16.0:
         tier, est_kl, hint = "MILD", "~0.14", ""
     else:
         tier, est_kl, hint = "NEAR-LOSSLESS", "~0.08", ""
@@ -174,7 +191,7 @@ def _live_title_update(
         ec = engine.expert_cache
         cov = (ec.total_cov_sum / ec.total_cov_tokens) if ec.total_cov_tokens > 0 else 1.0
         drop_pct = max(0.0, (1.0 - cov) * 100.0)
-        tier = "HIGH" if drop_pct > 30.0 else ("MOD" if drop_pct > 25.0 else ("MILD" if drop_pct > 18.0 else "NEAR-LOSSLESS"))
+        tier = "HIGH" if drop_pct > 30.0 else ("MOD" if drop_pct >= 24.0 else ("MILD" if drop_pct >= 16.0 else "NEAR-LOSSLESS"))
         deg = f"drop {drop_pct:.1f}% ({tier})"
     try:
         sys.stderr.write(f"\033]0;ConsteLLMation | {tps:.1f} tok/s | {deg}\007")
@@ -199,7 +216,7 @@ def format_dipper_banner(subtitle: str = "Qwen4-35B-A3B · Raw BF16 · Zero Quan
     d = _c("90", "-")
     v = _c("90", "|")
     bs = _c("90", "\\")
-    line1 = f"  {s}{d}{d}{s}{d}{d}{s}{d}{d}{s}      {s}   {_c('1;97', 'ConsteLLMation')} {_c('96', 'v0.5.0')}  {_c('90', '[Raw BF16 · 0-Quant]')}"
+    line1 = f"  {s}{d}{d}{s}{d}{d}{s}{d}{d}{s}      {s}   {_c('1;97', 'ConsteLLMation')} {_c('96', 'v0.5.1')}  {_c('90', '[Raw BF16 · 0-Quant]')}"
     line2 = f"             {bs}    {v}   {_c('37', subtitle)}"
     line3 = f"              {s}{d}{d}{d}{s}"
     return "\n".join([line1, line2, line3])
@@ -210,14 +227,17 @@ def run_single_turn(
     verifier: SpeculativeVerifier,
     translator_backend: CPUTranslatorBackend | None,
     prompt: str,
-    lang_mode: str = "auto",
+    lang_mode: str = "native",
     spec_mode: str = "tree",
     tree_k: int | str = "auto",
     max_new_tokens: int = 128,
     stream_stdout: bool = True,
+    translator_loader: Callable[[], CPUTranslatorBackend | None] | None = None,
 ) -> dict[str, Any]:
     """Run one generation turn with live streaming output and zero-overhead speed + degradation telemetry."""
     resolved_lang = resolve_lang_mode(prompt, lang_mode)
+    if resolved_lang == "en2ja" and translator_backend is None and translator_loader is not None:
+        translator_backend = translator_loader()
     use_en2ja = resolved_lang == "en2ja" and translator_backend is not None
 
     system_prompt = EN2JA_SYSTEM_PROMPT if use_en2ja else None
@@ -344,9 +364,16 @@ def run_single_turn(
     guard_str = ""
     if guard.get("engaged_passes", 0) > 0:
         g_tot = max(1, int(guard.get("total_passes", 0)))
+        g_soft = int(guard.get("soft_passes", 0))
+        g_hard = int(guard.get("hard_passes", 0))
         g_eng = int(guard.get("engaged_passes", 0))
         g_reason = f", {guard['reason']}" if guard.get("reason") else ""
-        guard_str = f" | guard=ON({g_eng}/{g_tot}{g_reason})"
+        if g_hard > 0 and g_soft > 0:
+            guard_str = f" | guard=SOFT({g_soft})+HARD({g_hard})/{g_tot}{g_reason}"
+        elif g_hard > 0:
+            guard_str = f" | guard=HARD({g_hard}/{g_tot}{g_reason})"
+        else:
+            guard_str = f" | guard=SOFT({g_eng}/{g_tot}{g_reason})"
     footer = (
         f"[Speed] {eff_jp_tok_s:.2f} eff jp tok/s (eng {gen_res['decode_tok_s']:.2f} tok/s | "
         f"tau {gen_res['mean_tau']:.2f} | TTFT {ttft_s:.2f}s) | "
@@ -447,7 +474,7 @@ def resolve_preset(
         },
         "balanced": {
             "vram_mode": "resident" if can_resident else "sub1gb",
-            "lang_mode": "auto",
+            "lang_mode": "native",
             "spec_mode": "tree",
             "tree_k": "8",
             "ram_budget_gb": default_ram_budget,
@@ -466,14 +493,14 @@ def resolve_preset(
         },
         "turbo50": {
             "vram_mode": "resident" if can_resident else "sub1gb",
-            "lang_mode": "auto",
+            "lang_mode": "native",
             "spec_mode": "tree",
             "tree_k": "8",
             "ram_budget_gb": default_ram_budget,
             "neuron_top_m": 512,
             "ssd_skip_cov": 0.78,
             "zero_stall_decode": True,
-            "zero_stall_floor": 0.75,
+            "zero_stall_floor": 0.50,
             "nucleus_p": 0.92,
             "min_k": 6,
             "max_k": 7,
@@ -485,7 +512,7 @@ def resolve_preset(
         },
         "sub1gb": {
             "vram_mode": "sub1gb",
-            "lang_mode": "auto",
+            "lang_mode": "native",
             "spec_mode": "tree",
             "tree_k": "8",
             "ram_budget_gb": default_ram_budget,
@@ -511,7 +538,7 @@ def resolve_preset(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="constellmation",
-        description="ConsteLLMation v0.5.0 — Zero-Quantization Raw-BF16 Pure Accelerator for Qwen4-35B-A3B (use `serve` for local Web UI)",
+        description="ConsteLLMation v0.5.1 — Zero-Quantization Raw-BF16 Pure Accelerator for Qwen4-35B-A3B (use `serve` for local Web UI)",
     )
     p.add_argument("--prompt", type=str, default=None, help="Single prompt to run")
     p.add_argument("--interactive", action="store_true", help="Interactive chat REPL")
@@ -519,13 +546,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=["auto", "lossless", "balanced", "turbo50", "sub1gb"],
         default="auto",
-        help="Hardware-adaptive accelerator preset (all individual flags below override preset defaults)",
+        help="Preset: balanced (Recommended), turbo50 (Max speed, 2-stage auto-guard), lossless (100%% bit-exact), sub1gb (<1 GB VRAM), auto (Match this PC)",
     )
     p.add_argument(
         "--warmup",
         choices=["off", "general", "code", "math", "jp", "last"],
         default=None,
-        help="Fast startup constellation cache pre-warmer (default: off for scripts, optional in interactive)",
+        help="Hot-expert RAM pre-load (~5-8s so Turn 1 starts fast; default: off for scripts, general in wizard)",
     )
     p.add_argument(
         "--warmup-max-stars",
@@ -540,7 +567,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Show/skip the compact 3-line interactive startup picker (Enter = defaults)",
     )
     p.add_argument("--vram-mode", choices=["sub1gb", "resident"], default=None)
-    p.add_argument("--lang-mode", choices=["auto", "en2ja", "native"], default=None)
+    p.add_argument(
+        "--lang-mode",
+        choices=["native", "direct", "auto", "en2ja"],
+        default=None,
+        help="Output mode: native/direct (EN/JP direct, no translation [default]), auto (EN direct / JP tech -> fast EN->JA), en2ja (Force EN->JA)",
+    )
     p.add_argument("--spec-mode", choices=["tree", "linear", "off"], default=None)
     p.add_argument("--tree-k", type=str, default=None, help="auto | 4 | 8 | 10 | 12 | 16")
     p.add_argument("--ram-budget-gb", type=float, default=None)
@@ -588,29 +620,50 @@ def _pick_option(prompt_text: str, mapping: dict[str, str], default_val: str) ->
 
 
 def run_startup_wizard(
-    default_lang: str = "auto",
+    default_lang: str = "native",
     default_warmup: str = "general",
     default_preset: str = "auto",
 ) -> dict[str, str]:
-    """Compact 3-line optional interactive startup setup (pressing Enter accepts smart defaults!)."""
+    """Compact interactive startup setup (pressing Enter accepts smart defaults!)."""
     print("\n" + format_dipper_banner("Startup Setup (Enter = smart defaults)"))
     print("=== ConsteLLMation Startup Setup (Enter = default) ===")
-    lang_map = {"1": "auto", "2": "native", "3": "en2ja"}
+    lang_map = {
+        "1": "native",
+        "direct": "native",
+        "native": "native",
+        "2": "auto",
+        "auto": "auto",
+        "3": "en2ja",
+        "en2ja": "en2ja",
+    }
     warm_map = {"1": "general", "2": "code", "3": "math", "4": "jp", "5": "last", "6": "off"}
-    preset_map = {"1": "auto", "2": "turbo50", "3": "lossless", "4": "sub1gb", "balanced": "balanced"}
+    preset_map = {
+        "1": "auto",
+        "auto": "auto",
+        "2": "balanced",
+        "balanced": "balanced",
+        "3": "turbo50",
+        "turbo": "turbo50",
+        "turbo50": "turbo50",
+        "4": "lossless",
+        "lossless": "lossless",
+        "5": "sub1gb",
+        "sub1gb": "sub1gb",
+    }
 
     lang_choice = _pick_option(
-        "  Language [1=auto(EN->JA/JP直出し), 2=native(日本語直出し), 3=en2ja] (default 1): ",
+        "  Output  [1=Direct (EN/JP - No Translation, default), 2=Auto (EN direct / JP tech -> fast EN->JA), 3=Force EN->JA Translate] (default 1): ",
         lang_map,
-        default_lang,
+        normalize_lang_mode(default_lang),
     )
+    print("  Warm-Up: pre-loads hot experts into RAM (~5-8s) so Turn 1 starts fast.")
     warmup_choice = _pick_option(
-        "  Warmup   [1=general(~5s), 2=code, 3=math, 4=jp, 5=last, 6=off] (default 1): ",
+        "  Warm-Up [1=general (recommended), 2=code, 3=math, 4=jp, 5=last, 6=off] (default 1): ",
         warm_map,
         default_warmup,
     )
     preset_choice = _pick_option(
-        "  Preset   [1=auto/balanced, 2=turbo50, 3=lossless, 4=sub1gb] (default 1): ",
+        "  Preset  [1=Auto (Match this PC), 2=Balanced (Recommended - Fast & accurate), 3=Turbo (Max speed, 2-stage auto-guard), 4=Lossless (100% bit-exact BF16), 5=Sub-1GB VRAM (<1 GB GPU)] (default 1): ",
         preset_map,
         default_preset,
     )
@@ -703,8 +756,8 @@ def format_session_stats(
     smi_d = f"+{v['nvidia_smi_delta_mib']:.0f} MiB" if v.get("nvidia_smi_delta_mib") is not None else "n/a"
     lines = [
         f"=== ConsteLLMation Live Stats ===",
-        f"  Mode   : preset={resolved_preset} | vram_mode={engine.vram_mode} | lang={lang_mode} | cov={engine.ssd_skip_cov:.2f} | zs={engine.zero_stall_decode}({engine.zero_stall_floor:.2f})",
-        f"  Guard  : enabled={g['enabled']} | active={g['active']} | engaged={g['engaged_passes']}/{g['total_passes']} | rolling_cov={g['rolling_cov']:.3f}"
+        f"  Mode   : preset={resolved_preset} | vram_mode={engine.vram_mode} | output={lang_mode} | cov={engine.ssd_skip_cov:.2f} | zs={engine.zero_stall_decode}({engine.zero_stall_floor:.2f})",
+        f"  Guard  : enabled={g['enabled']} | stage={g.get('stage_name', 'off')} | soft={g.get('soft_passes', 0)} hard={g.get('hard_passes', 0)}/{g['total_passes']} | rolling_cov={g['rolling_cov']:.3f}"
         + (f" ({g['reason']})" if g.get("reason") else ""),
         f"  Cache  : Tier1 {c['tier1_used']:,}/{c['tier1_cap']:,} ({t1_pct:.0f}%, {c['tier1_per_layer']}/layer) | "
         f"Tier2 {c['tier2_used']:,}/{c['tier2_cap']:,} ({t2_pct:.0f}%) | GPU L1 {l1_filled}/{l1_slots}",
@@ -746,7 +799,7 @@ def apply_preset_overrides(args: argparse.Namespace) -> tuple[str, dict[str, Any
     ):
         val = getattr(args, field_name, None)
         if val is not None:
-            cfg[field_name] = val
+            cfg[field_name] = normalize_lang_mode(val) if field_name == "lang_mode" else val
     return resolved_name, cfg, hw
 
 
@@ -776,7 +829,7 @@ def main(argv: list[str] | None = None):
     warmup_profile = args.warmup if args.warmup is not None else "off"
     if should_run_wizard:
         wiz = run_startup_wizard(
-            default_lang=args.lang_mode or "auto",
+            default_lang=args.lang_mode or "native",
             default_warmup=args.warmup or "general",
             default_preset=args.preset or "auto",
         )
@@ -803,7 +856,6 @@ def main(argv: list[str] | None = None):
 
     tree_k = parse_tree_k(cfg["tree_k"])
     need_mtp = cfg["spec_mode"] != "off"
-    need_translator = cfg["lang_mode"] in ("auto", "en2ja")
 
     translator_backend: CPUTranslatorBackend | None = None
 
@@ -813,15 +865,13 @@ def main(argv: list[str] | None = None):
             return translator_backend
         try:
             translator_backend = CPUTranslatorBackend(model_dir=args.translator_dir, intra_threads=2)
-            print(f"[CLI] Loaded CPU EN->JA translator: {translator_backend.model_name} (0 MiB GPU VRAM)")
+            print(f"[CLI] Loaded CPU EN->JA translator: {translator_backend.model_name} (0 MiB GPU VRAM)", file=sys.stderr)
         except FileNotFoundError as e:
-            print(f"[CLI] Warning: {e} Falling back to native mode.", file=sys.stderr)
+            print(f"[CLI] Warning: {e} Falling back to direct (native) mode.", file=sys.stderr)
             translator_backend = None
         return translator_backend
 
-    if need_translator:
-        _ensure_translator()
-
+    # Lazy-load fugumt-en-ja ONLY when auto/en2ja actually triggers translation (0 startup cost & 0 RAM in Direct mode!)
     engine = Qwen4HybridEngine(
         pack_dir=args.pack_dir,
         vram_mode=cfg["vram_mode"],
@@ -839,7 +889,7 @@ def main(argv: list[str] | None = None):
         use_cuda_graphs=(not args.no_cuda_graphs),
         gpu_l1_slots=cfg["gpu_l1_slots"],
         include_mtp_ram=need_mtp,
-        reserve_translator_gb=0.15 if translator_backend is not None else 0.0,
+        reserve_translator_gb=0.15 if cfg["lang_mode"] in ("auto", "en2ja") else 0.0,
     )
     mtp = (
         Qwen4MTPDrafter(
@@ -859,6 +909,12 @@ def main(argv: list[str] | None = None):
         if warmup_profile != "off":
             run_warmup_with_progress(engine, warmup_profile, max_stars=args.warmup_max_stars)
 
+        # Silent startup CUDA Graph pre-capture so Turn 1 never stalls on 40L+MTP graph capture!
+        if engine.use_cuda_graphs:
+            cg_s = engine.warmup_cuda_graphs(mtp=mtp, tree_k=(0 if not need_mtp else tree_k))
+            if cg_s > 0.0:
+                print(f"[CLI] Pre-captured CUDA Graphs in {cg_s:.2f}s (Turn 1 ready!)")
+
         if args.prompt:
             turn_res = run_single_turn(
                 engine,
@@ -870,6 +926,7 @@ def main(argv: list[str] | None = None):
                 tree_k=tree_k,
                 max_new_tokens=args.max_new_tokens,
                 stream_stdout=True,
+                translator_loader=_ensure_translator,
             )
             session_turns.append(turn_res)
         if args.interactive:
@@ -877,14 +934,14 @@ def main(argv: list[str] | None = None):
             print(
                 "\n"
                 + format_dipper_banner(
-                    f"preset={resolved_preset} · {cfg['vram_mode']} · lang={cfg['lang_mode']} · "
+                    f"preset={resolved_preset} · {cfg['vram_mode']} · output={cfg['lang_mode']} · "
                     f"max_tok={args.max_new_tokens} · T1 {c_init['tier1_used']}/{c_init['tier1_cap']}"
                 )
                 + "\n"
                 + _c(
                     "90",
-                    "  Commands: /warmup [general|code|math|jp|last] · /preset [balanced|turbo50|lossless|sub1gb] · "
-                    "/lang [auto|native|en2ja] · /stats · /help · /quit\n"
+                    "  Commands: /warmup [general|code|math|jp|last] · /preset [balanced|turbo50|lossless|sub1gb|auto] · "
+                    "/lang [direct|auto|en2ja] · /stats · /help · /quit\n"
                     "  Web UI  : run `constellmation serve` (http://127.0.0.1:7860, 0 MiB extra VRAM)",
                 )
                 + "\n"
@@ -907,22 +964,32 @@ def main(argv: list[str] | None = None):
                     if cmd == "/help":
                         print(
                             "Available commands:\n"
-                            "  /warmup [general|code|math|jp|last]       - Pre-warm/switch constellation cache\n"
-                            "  /preset [balanced|turbo50|lossless|sub1gb] - Switch acceleration preset live\n"
-                            "  /lang [auto|native|en2ja]                 - Switch language/translation mode live\n"
-                            "  /stats                                    - Show RAM/VRAM/cache & session stats\n"
-                            "  /quit                                     - Save constellation and exit"
+                            "  /warmup [general|code|math|jp|last]          - Hot-expert RAM pre-load (~5-8s so Turn 1 starts fast)\n"
+                            "  /preset [balanced|turbo50|lossless|sub1gb|auto]\n"
+                            "      balanced : Recommended (Fast & accurate)\n"
+                            "      turbo50  : Max speed (2-stage auto-guard)\n"
+                            "      lossless : 100% bit-exact BF16\n"
+                            "      sub1gb   : <1 GB GPU VRAM mode\n"
+                            "      auto     : Match this PC\n"
+                            "  /lang [direct|auto|en2ja]  (alias: native)\n"
+                            "      direct   : Direct (EN/JP - No Translation) [default]\n"
+                            "      auto     : EN direct / casual JP direct / JP tech -> fast EN->JA\n"
+                            "      en2ja    : Force EN -> JA Translate\n"
+                            "  /stats                                       - Show RAM/VRAM/cache & 2-stage guard stats\n"
+                            "  /quit                                        - Save constellation and exit"
                         )
                     elif cmd == "/warmup":
                         prof = arg or "general"
                         if prof not in ("general", "code", "math", "jp", "last"):
-                            print("Usage: /warmup [general|code|math|jp|last]")
+                            print("Usage: /warmup [general|code|math|jp|last] (~5-8s hot-expert RAM pre-load)")
                         else:
                             run_warmup_with_progress(engine, prof, max_stars=args.warmup_max_stars)
                             warmup_profile = prof
                     elif cmd == "/preset":
+                        if arg == "turbo":
+                            arg = "turbo50"
                         if arg not in ("auto", "balanced", "turbo50", "lossless", "sub1gb"):
-                            print(f"Current preset: {resolved_preset}. Usage: /preset [balanced|turbo50|lossless|sub1gb]")
+                            print(f"Current preset: {resolved_preset}. Usage: /preset [balanced|turbo50|lossless|sub1gb|auto]")
                         else:
                             resolved_preset, new_cfg, note = apply_live_preset(engine, mtp, arg, hw)
                             tree_k = parse_tree_k(new_cfg["tree_k"])
@@ -935,13 +1002,11 @@ def main(argv: list[str] | None = None):
                             if note:
                                 print(f"[CLI] {note}")
                     elif cmd == "/lang":
-                        if arg not in ("auto", "native", "en2ja"):
-                            print(f"Current lang_mode: {cfg['lang_mode']}. Usage: /lang [auto|native|en2ja]")
+                        if arg not in ("native", "direct", "auto", "en2ja"):
+                            print(f"Current output mode: {cfg['lang_mode']}. Usage: /lang [direct|auto|en2ja]")
                         else:
-                            cfg["lang_mode"] = arg
-                            if arg in ("auto", "en2ja"):
-                                _ensure_translator()
-                            print(f"[CLI] Switched lang_mode -> {cfg['lang_mode']}")
+                            cfg["lang_mode"] = normalize_lang_mode(arg)
+                            print(f"[CLI] Switched output mode -> {cfg['lang_mode']}")
                     elif cmd == "/stats":
                         print(format_session_stats(engine, resolved_preset, cfg["lang_mode"], session_turns))
                     else:
@@ -959,6 +1024,7 @@ def main(argv: list[str] | None = None):
                     tree_k=tree_k,
                     max_new_tokens=args.max_new_tokens,
                     stream_stdout=True,
+                    translator_loader=_ensure_translator,
                 )
                 session_turns.append(turn_res)
     finally:

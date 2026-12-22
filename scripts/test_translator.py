@@ -130,12 +130,16 @@ def _run_stream(backend: CPUTranslatorBackend, text: str, chunk_size: int = 7) -
 
 
 def main():
-    # 1. Test auto language router
+    # 1. Test auto language router + direct alias + casual Japanese stays native
     assert resolve_lang_mode("PythonでLRUキャッシュを実装してください", "auto") == "en2ja"
     assert resolve_lang_mode("5桁の正の整数のうち7を少なくとも1回含む個数は？", "auto") == "en2ja"
+    assert resolve_lang_mode("日本語のテストです。喋れる？", "auto") == "native"
+    assert resolve_lang_mode("こんにちは！今日の天気はどうですか？", "auto") == "native"
     assert resolve_lang_mode("江戸時代の参勤交代制度の目的を3点で説明してください。", "auto") == "native"
     assert resolve_lang_mode("取引先へのお礼のビジネスメールを敬語で書いてください。", "auto") == "native"
     assert resolve_lang_mode("Write a Python LRU cache.", "auto") == "native"
+    assert resolve_lang_mode("PythonでLRUキャッシュを実装してください", "direct") == "native"
+    assert resolve_lang_mode("PythonでLRUキャッシュを実装してください", "native") == "native"
     assert resolve_lang_mode("Write a Python LRU cache.", "en2ja") == "en2ja"
     print("[test_translator] Language router tests PASS!")
 

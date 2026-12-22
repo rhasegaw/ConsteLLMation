@@ -8,7 +8,9 @@
 
 **English** | [日本語 (Japanese Overview)](#japanese-overview)
 
-> **ConsteLLMation** runs **105.8 GiB raw unquantized BF16 `Qwen4-35B-A3B`** (40 layers × 256 experts/layer, Top-8 active, 38.2 GiB N-gram PLE tables) on a single **8 GB VRAM consumer GPU + 32 GB RAM + USB SSD** — with **zero weight quantization (0 bits dropped)**, **12/12 bit-exact lossless speculative equivalence**, a **strict `< 1,024 MiB` `nvidia-smi` VRAM mode (`sub1gb`)**, live calibrated degradation telemetry, and a **0 MiB extra VRAM** local Big Dipper (北斗七星) Web UI.
+> **ConsteLLMation v0.5.1** runs **105.8 GiB raw unquantized BF16 `Qwen4-35B-A3B`** (40 layers × 256 experts/layer, Top-8 active, 38.2 GiB N-gram PLE tables) on a single **8 GB VRAM consumer GPU + 32 GB RAM + USB SSD** — with **zero weight quantization (0 bits dropped)**, **12/12 bit-exact lossless speculative equivalence**, a **strict `< 1,024 MiB` `nvidia-smi` VRAM mode (`sub1gb`)**, live calibrated degradation telemetry, and a **0 MiB extra VRAM** local Big Dipper (北斗七星) Web UI.
+>
+> *What's new in v0.5.1:* Two-Stage Auto-Guard for `turbo50` (Soft Guard keeps non-blocking `zero_stall` while Hard Guard prevents RAM-starvation collapse), full-capacity (~87%) Tier-1 pre-warming, silent startup CUDA Graph pre-capture + fast non-lossless prefill, `Direct` (`native`) default output with lazy-loaded EN→JA and casual-JP-safe `auto` routing, calibrated creative-writing telemetry, and clean warning-free CLI/Web UI labels.
 
 ---
 
@@ -157,8 +159,8 @@ python -m src.web --preset balanced --port 7860
 ```
 - Pure Python stdlib `ThreadingHTTPServer` + Server-Sent Events (SSE), single self-contained offline HTML file (`src/static/index.html`).
 - Live 7-star Big Dipper SVG reflects engine state (`idle`, `warming`, `streaming`, `exact`, `guarded`).
-- First-time setup bar: Preset (`auto`/`balanced`/`turbo50`/`lossless`/`sub1gb`), Language (`auto`/`native`/`en2ja`), Max Tokens (default `1024`), and one-click Cache Warm-Up (`general`/`code`/`math`/`jp`/`last`).
-- Every turn displays zero-overhead telemetry (`eff jp tok/s`, `eng tok/s`, `TTFT`, `τ`, Calibrated Degradation badge + `guard=ON/OFF`, `VRAM MiB`, `RAM Tier-1 hit %`).
+- First-time setup bar: Preset (`Balanced` / `Turbo` / `Lossless` / `Sub-1GB VRAM` / `Auto`), Output (`Direct` [default] / `Auto` / `Force EN→JA`), Max Tokens (default `1024`), and one-click Cache Warm-Up (`general`/`code`/`math`/`jp`/`last`).
+- Every turn displays zero-overhead telemetry (`eff jp tok/s`, `eng tok/s`, `TTFT`, `τ`, Calibrated Degradation badge + `guard=SOFT/HARD/OFF`, `VRAM MiB`, `RAM Tier-1 hit %`).
 
 **Option B: Interactive CLI & Startup Wizard**
 ```bash
@@ -166,9 +168,9 @@ constellmation --interactive            # Shows compact 3-line setup wizard (Ent
 constellmation --interactive --no-wizard --preset balanced --warmup general
 ```
 In-chat REPL slash commands:
-- `/warmup [general|code|math|jp|last]` — Pre-warm or switch domain constellation (`~5–6s`)
-- `/preset [balanced|turbo50|lossless|sub1gb]` — Switch acceleration preset live
-- `/lang [auto|native|en2ja]` — Switch language/translation mode live
+- `/warmup [general|code|math|jp|last]` — Hot-expert RAM pre-load (`~5–8s`, fills ~87% Tier-1)
+- `/preset [balanced|turbo50|lossless|sub1gb|auto]` — Switch acceleration preset live
+- `/lang [direct|auto|en2ja]` — Switch output mode live (`direct`/`native` default; `en2ja` lazy-loads on demand)
 - `/stats` — Inspect live VRAM, RSS, Tier-1/Tier-2/GPU-L1 fill, and self-defense guard state
 - `/help`, `/quit` — Show help or save `last_session_stars.json` and exit
 
@@ -225,7 +227,7 @@ ConsteLLMation is released under the **Apache License 2.0** (see [`LICENSE`](LIC
   author  = {Rhasegaw},
   title   = {ConsteLLMation: Zero-Quantization Raw-BF16 Pure Accelerator for Fine-Grained MoE LLMs},
   year    = {2026},
-  version = {0.5.0},
+  version = {0.5.1},
   url     = {https://github.com/Rhasegaw/ConsteLLMation},
   license = {Apache-2.0}
 }

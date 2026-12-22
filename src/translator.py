@@ -5,9 +5,9 @@ Runs 100% on CPU via CTranslate2 INT8 (0 MB extra GPU VRAM, ~0.3-0.7 GiB RAM, 60
   \\[...\\]), inline math ($...$, \\(...\\)), and Markdown structure 100% verbatim.
 - Dispatches prose sentences asynchronously to a background CPU thread as English tokens stream
   out of Qwen4-35B-A3B, hiding translation latency behind LLM generation.
-- Supports `--lang-mode auto | en2ja | native` with a clean heuristic router that keeps
-  Japanese-specific writing/keigo/Japan-culture prompts in `native` while routing technical,
-  coding, math, research, and general QA prompts to `en2ja`.
+- Supports `--lang-mode native | direct | auto | en2ja` (default `native` / Direct — No Translation).
+  In `auto` mode, casual/general Japanese stays `native`, routing to `en2ja` ONLY for clear coding,
+  math, algorithm, or technical engineering prompts.
 """
 
 from __future__ import annotations
@@ -17,8 +17,11 @@ import queue
 import re
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Callable
+
+warnings.filterwarnings("ignore", message=r".*sacremoses.*", category=UserWarning)
 
 import ctranslate2
 from transformers import AutoTokenizer
@@ -48,34 +51,52 @@ _RE_NATIVE_JA_CUES = re.compile(
     r"和訳|英訳|翻訳して|添削|校正|自然な日本語|日本語で書)"
 )
 
-# Technical / coding / math cues -> strongly favor `en2ja` when user writes in Japanese
+# Technical / coding / math / engineering cues -> route JP prompts to `en2ja` in `auto` mode
 _RE_TECH_CUES = re.compile(
-    r"(python|cuda|c\+\+|rust|javascript|typescript|sql|docker|kubernetes|linux|git|"
-    r"コード|実装|アルゴリズム|クラス|関数|バグ|リファクタ|最適化|計算量|"
-    r"数学|確率|組合せ|組み合わせ|積分|微分|線形代数|証明|方程式|整数|桁|"
-    r"gpu|vram|pcie|cpu|avx|llm|transformer|attention|moe|deltanet|キャッシュ|メモリ)",
+    r"(python|cuda|c\+\+|rust|java(?:script)?|typescript|golang|sql|html|css|bash|shell|"
+    r"docker|kubernetes|linux|git|api|http|tcp|udp|json|regex|正規表現|"
+    r"コード|プログラム|スクリプト|実装|アルゴリズム|データ構造|クラス|関数|メソッド|"
+    r"バグ|デバッグ|リファクタ|最適化|計算量|時間計算量|空間計算量|ソート|探索|再帰|"
+    r"数学|確率|期待値|統計|組合せ|組み合わせ|順列|積分|微分|線形代数|行列|ベクトル|"
+    r"証明|方程式|不等式|整数|素数|約数|倍数|桁|幾何|面積|体積|数列|極限|複素数|三角関数|"
+    r"gpu|vram|pcie|cpu|avx|simd|llm|transformer|attention|moe|deltanet|kv\s*cache|"
+    r"キャッシュ|メモリ|スレッド|非同期|asyncio|並列|分散|データベース|インデックス|"
+    r"ネットワーク|暗号|ハッシュ|コンパイラ|アーキテクチャ|ベンチマーク|プロファイリング|"
+    r"```|\$[^$\n]+\$)",
     re.IGNORECASE,
 )
 
 
-def resolve_lang_mode(prompt: str, requested_mode: str = "auto") -> str:
-    """Resolve `auto | en2ja | native` for a given user prompt."""
-    mode = requested_mode.lower().strip()
+def normalize_lang_mode(requested_mode: str | None = "native") -> str:
+    """Normalize user-supplied lang_mode (`direct` -> `native`)."""
+    mode = (requested_mode or "native").lower().strip()
+    if mode == "direct":
+        return "native"
+    if mode not in ("native", "auto", "en2ja"):
+        raise ValueError(f"Unknown lang_mode: {requested_mode!r} (expected native|direct|auto|en2ja)")
+    return mode
+
+
+def resolve_lang_mode(prompt: str, requested_mode: str = "native") -> str:
+    """Resolve `native | direct | auto | en2ja` for a given user prompt."""
+    mode = normalize_lang_mode(requested_mode)
     if mode in ("en2ja", "native"):
         return mode
-    if mode != "auto":
-        raise ValueError(f"Unknown lang_mode: {requested_mode!r} (expected auto|en2ja|native)")
 
-    # If the prompt has no Japanese characters at all, answer natively in English!
+    # If the prompt has no Japanese characters at all, answer directly (e.g. English).
     if not _RE_JA_CHAR.search(prompt):
         return "native"
 
-    # If prompt explicitly asks for Japanese-specific prose/culture/keigo (and not primarily tech), keep native!
-    if _RE_NATIVE_JA_CUES.search(prompt) and not _RE_TECH_CUES.search(prompt):
+    # Explicit Japanese writing, keigo, creative, translation, or Japan-culture cues -> always native!
+    if _RE_NATIVE_JA_CUES.search(prompt):
         return "native"
 
-    # Default for Japanese technical/coding/math/QA prompts: fast English generation + streaming EN->JA!
-    return "en2ja"
+    # Route Japanese prompts to fast EN->JA ONLY when they clearly request coding, math,
+    # algorithms, or technical engineering explanations. Casual/general Japanese stays native!
+    if _RE_TECH_CUES.search(prompt):
+        return "en2ja"
+
+    return "native"
 
 
 # Inline code (`...`) and inline/display math ($...$, \(...\)) protector regex
