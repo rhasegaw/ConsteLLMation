@@ -1,0 +1,72 @@
+{
+  "fugumt_en_ja_ct2_int8": {
+    "name": "fugumt-en-ja",
+    "model_dir": "D:\\Models\\Translators\\fugumt-en-ja-ct2-int8",
+    "load_s": 0.219,
+    "ram_delta_gib": 0.082,
+    "intra_threads": 4,
+    "mean_jp_tok_s": 639.4,
+    "mean_jp_char_s": 1295.8,
+    "outputs": {
+      "coding_lru": {
+        "en": "Here is a thread-safe LRU cache implementation in Python using OrderedDict and RLock. Every get and put operation acquires the reentrant lock to prevent race conditions across concurrent threads, and evicts the least recently used entry in O(1) time once capacity is exceeded.",
+        "ja": "以下は、OrderedDictとRLockを使用したPythonのスレッドセーフなLRUキャッシュ実装である。getとputの操作はすべて、並列スレッド間の競合状態を防ぐためにreentrantロックを取得し、容量を超えるとO(1)時間内で最も最近使用されていないエントリを排除する。",
+        "n_ja_toks": 60,
+        "n_ja_chars": 142,
+        "latency_ms": 77.13,
+        "jp_tok_s": 777.9
+      },
+      "math_combinatorics": {
+        "en": "To count how many 5-digit positive integers contain the digit 7 at least once, we use complementary counting. First, there are 90,000 total 5-digit integers from 10,000 to 99,999. Next, we count the 5-digit integers that contain no digit 7 at all: the leading digit has 8 choices (1 through 9 excluding 7), and each of the remaining four digits has 9 choices, giving 8 times 9 to the fourth power equals 52,488.",
+        "ja": "5桁の正の整数が 少なくとも1回は 桁7を含む数を数えるために 補完的な数を使います まず 合計で9万の5桁の整数が 10,000から99,999まで存在します 次に 数字7を全く含まない 5桁の整数を数えます 先頭の数字は8つの選択肢(1から9) 残りの4桁のそれぞれに9つの選択肢があり 残りの4桁のそれぞれは8倍9で 四つ目の力は52,488です",
+        "n_ja_toks": 108,
+        "n_ja_chars": 176,
+        "latency_ms": 174.77,
+        "jp_tok_s": 618.0
+      },
+      "tech_hybrid_attn": {
+        "en": "Hybrid attention architectures combine Gated DeltaNet linear-time recurrent layers with periodic full-attention layers. This design keeps recurrent memory strictly constant across long contexts while preserving exact random-access retrieval through a small number of sparse full-attention KV caches.",
+        "ja": "ハイブリッドアテンションアーキテクチャは、Gated DeltaNet線形時間リカレント層と周期的フルアテンション層を組み合わせたもので、少数のスパースフルアテンションKVキャッシュによる正確なランダムアクセス検索を維持しながら、長いコンテキストでリカレントメモリを厳密に一定に保つ。",
+        "n_ja_toks": 59,
+        "n_ja_chars": 142,
+        "latency_ms": 103.1,
+        "jp_tok_s": 572.3
+      }
+    }
+  },
+  "nllb_600m_ct2_int8": {
+    "name": "nllb-200-600M",
+    "model_dir": "D:\\Models\\Translators\\nllb-200-distilled-600M-ct2-int8",
+    "load_s": 2.35,
+    "ram_delta_gib": 0.837,
+    "intra_threads": 4,
+    "mean_jp_tok_s": 52.2,
+    "mean_jp_char_s": 91.4,
+    "outputs": {
+      "coding_lru": {
+        "en": "Here is a thread-safe LRU cache implementation in Python using OrderedDict and RLock. Every get and put operation acquires the reentrant lock to prevent race conditions across concurrent threads, and evicts the least recently used entry in O(1) time once capacity is exceeded.",
+        "ja": "これは,OrderedDictとRLockを使用して Pythonで Thread-secure LRUキャッシュ実装です.すべての get and put 操作は,同時のスレッドを介してレース条件を防ぐため,再入力ロックを取得し,容量を超えると,O(1) タイムで最近使用された最小入力を排除します.",
+        "n_ja_toks": 72,
+        "n_ja_chars": 151,
+        "latency_ms": 1390.19,
+        "jp_tok_s": 51.8
+      },
+      "math_combinatorics": {
+        "en": "To count how many 5-digit positive integers contain the digit 7 at least once, we use complementary counting. First, there are 90,000 total 5-digit integers from 10,000 to 99,999. Next, we count the 5-digit integers that contain no digit 7 at all: the leading digit has 8 choices (1 through 9 excluding 7), and each of the remaining four digits has 9 choices, giving 8 times 9 to the fourth power equals 52,488.",
+        "ja": "5桁の正整数は何回か計算するには,補完的な数算を使用します. まず,1万から99,999までの5桁の整数合計は9万です.次に,7桁を含まない5桁の整数を数えます.前位数には8つの選択 (1から9を除いて7),残りの4桁のそれぞれには9つの選択があり,8倍9を4番目の力に等しい52,488.",
+        "n_ja_toks": 92,
+        "n_ja_chars": 145,
+        "latency_ms": 1802.2,
+        "jp_tok_s": 51.0
+      },
+      "tech_hybrid_attn": {
+        "en": "Hybrid attention architectures combine Gated DeltaNet linear-time recurrent layers with periodic full-attention layers. This design keeps recurrent memory strictly constant across long contexts while preserving exact random-access retrieval through a small number of sparse full-attention KV caches.",
+        "ja": "ハイブリッド注意力アーキテクチャは,ゲートデルタネット線形時間復旧層と周期的なフル注意力層を組み合わせます.このデザインは,長い文脈で復旧メモリを厳密に恒久させ,少数の稀なフル注意力 KVキャッシュを通じて正確なランダムアクセス回収を保ちます.",
+        "n_ja_toks": 75,
+        "n_ja_chars": 122,
+        "latency_ms": 1383.29,
+        "jp_tok_s": 54.2
+      }
+    }
+  }
+}

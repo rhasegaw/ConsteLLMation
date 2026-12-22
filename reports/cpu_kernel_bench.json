@@ -1,0 +1,96 @@
+{
+  "rot_split_merge": {
+    "bit_exact": true,
+    "merge_ms": 0.052,
+    "merge_gb_s": 120.8
+  },
+  "correctness": {
+    "1": {
+      "unique_experts": 8,
+      "max_abs_err_vs_f32": 6.705522537231445e-08,
+      "cos_vs_f32": 0.999999999999985,
+      "max_abs_err_vs_bf16": 0.00390625,
+      "cos_vs_bf16": 0.9999804489477471
+    },
+    "2": {
+      "unique_experts": 14,
+      "max_abs_err_vs_f32": 6.705522537231445e-08,
+      "cos_vs_f32": 0.9999999999999863,
+      "max_abs_err_vs_bf16": 0.00390625,
+      "cos_vs_bf16": 0.9999827533004216
+    },
+    "3": {
+      "unique_experts": 22,
+      "max_abs_err_vs_f32": 7.450580596923828e-08,
+      "cos_vs_f32": 0.9999999999999841,
+      "max_abs_err_vs_bf16": 0.00390625,
+      "cos_vs_bf16": 0.9999823486186362
+    },
+    "5": {
+      "unique_experts": 29,
+      "max_abs_err_vs_f32": 8.940696716308594e-08,
+      "cos_vs_f32": 0.9999999999999816,
+      "max_abs_err_vs_bf16": 0.00390625,
+      "cos_vs_bf16": 0.9999810353577623
+    },
+    "9": {
+      "unique_experts": 37,
+      "max_abs_err_vs_f32": 1.1920928955078125e-07,
+      "cos_vs_f32": 0.9999999999999795,
+      "max_abs_err_vs_bf16": 0.00390625,
+      "cos_vs_bf16": 0.9999799609695019
+    },
+    "17": {
+      "unique_experts": 45,
+      "max_abs_err_vs_f32": 1.1920928955078125e-07,
+      "cos_vs_f32": 0.9999999999999725,
+      "max_abs_err_vs_bf16": 0.005859375,
+      "cos_vs_bf16": 0.9999818372591172
+    }
+  },
+  "ddr5_benchmark": {
+    "max_threads": 20,
+    "cases": {
+      "1": {
+        "N_tokens": 1,
+        "U_per_layer": 8,
+        "U_40_layers": 320,
+        "mb_per_layer": 50.33,
+        "median_ms_per_layer": 0.983,
+        "mean_ms_per_layer": 1.085,
+        "ms_per_40_layers": 39.32,
+        "achieved_ddr5_gb_s": 51.2
+      },
+      "5": {
+        "N_tokens": 5,
+        "U_per_layer": 21,
+        "U_40_layers": 840,
+        "mb_per_layer": 132.12,
+        "median_ms_per_layer": 2.188,
+        "mean_ms_per_layer": 2.36,
+        "ms_per_40_layers": 87.52,
+        "achieved_ddr5_gb_s": 60.39
+      },
+      "9": {
+        "N_tokens": 9,
+        "U_per_layer": 31,
+        "U_40_layers": 1240,
+        "mb_per_layer": 195.04,
+        "median_ms_per_layer": 3.252,
+        "mean_ms_per_layer": 3.626,
+        "ms_per_40_layers": 130.07,
+        "achieved_ddr5_gb_s": 59.98
+      },
+      "17": {
+        "N_tokens": 17,
+        "U_per_layer": 41,
+        "U_40_layers": 1640,
+        "mb_per_layer": 257.95,
+        "median_ms_per_layer": 5.2,
+        "mean_ms_per_layer": 5.359,
+        "ms_per_40_layers": 208.0,
+        "achieved_ddr5_gb_s": 49.6
+      }
+    }
+  }
+}

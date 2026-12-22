@@ -1,0 +1,1295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ConsteLLMation — Raw BF16 Local MoE Interface</title>
+<style>
+  :root {
+    --bg: #080c15;
+    --bg-elev: #0e1523;
+    --bg-card: #121b2d;
+    --bg-input: #0b111e;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.26);
+    --text: #e6edf7;
+    --text-muted: #8b9bb4;
+    --text-dim: #607089;
+    --star: #bae6fd;
+    --accent: #7dd3fc;
+    --accent-soft: rgba(125, 211, 252, 0.12);
+    --emerald: #34d399;
+    --emerald-soft: rgba(52, 211, 153, 0.12);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --rose: #fb7185;
+    --rose-soft: rgba(251, 113, 133, 0.14);
+    --mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+    --sans: "Inter", "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", system-ui, -apple-system, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: radial-gradient(ellipse 90% 45% at 50% -10%, rgba(56, 189, 248, 0.08), transparent 65%), var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 0 18px;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 0 12px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .dipper-wrap {
+    display: flex;
+    align-items: center;
+    padding: 4px 8px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid var(--border);
+    transition: border-color 0.25s ease, box-shadow 0.25s ease;
+  }
+
+  .dipper-wrap[data-state="warming"] {
+    border-color: rgba(125, 211, 252, 0.42);
+    box-shadow: 0 0 16px rgba(125, 211, 252, 0.12);
+  }
+  .dipper-wrap[data-state="streaming-exact"] {
+    border-color: rgba(52, 211, 153, 0.45);
+    box-shadow: 0 0 16px rgba(52, 211, 153, 0.12);
+  }
+  .dipper-wrap[data-state="streaming"] {
+    border-color: rgba(125, 211, 252, 0.45);
+    box-shadow: 0 0 16px rgba(125, 211, 252, 0.14);
+  }
+  .dipper-wrap[data-state="streaming-guarded"] {
+    border-color: rgba(251, 191, 36, 0.48);
+    box-shadow: 0 0 16px rgba(251, 191, 36, 0.14);
+  }
+
+  .dipper-svg {
+    width: 92px;
+    height: 30px;
+    display: block;
+    overflow: visible;
+  }
+
+  .dipper-line {
+    fill: none;
+    stroke: rgba(186, 230, 253, 0.26);
+    stroke-width: 0.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: stroke 0.3s ease;
+  }
+  .dipper-wrap[data-state="streaming-exact"] .dipper-line { stroke: rgba(52, 211, 153, 0.45); }
+  .dipper-wrap[data-state="streaming-guarded"] .dipper-line { stroke: rgba(251, 191, 36, 0.45); }
+
+  .dipper-star {
+    fill: var(--star);
+    opacity: 0.32;
+    transition: opacity 0.35s ease, fill 0.35s ease, r 0.25s ease;
+  }
+  .dipper-star.lit { opacity: 0.92; }
+
+  @keyframes starPulse {
+    0%, 100% { opacity: 0.38; transform: scale(0.95); }
+    50% { opacity: 1.0; transform: scale(1.22); }
+  }
+  @keyframes starSweep {
+    0%, 100% { opacity: 0.25; }
+    45% { opacity: 1.0; }
+  }
+
+  .dipper-wrap[data-state="warming"] .dipper-star {
+    fill: var(--accent);
+    animation: starSweep 1.4s ease-in-out infinite;
+    animation-delay: calc(var(--i) * 0.16s);
+  }
+  .dipper-wrap[data-state="streaming"] .dipper-star {
+    fill: var(--accent);
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: starPulse 1.8s ease-in-out infinite;
+    animation-delay: calc(var(--i) * 0.22s);
+  }
+  .dipper-wrap[data-state="streaming-exact"] .dipper-star {
+    fill: var(--emerald);
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: starPulse 2.1s ease-in-out infinite;
+    animation-delay: calc(var(--i) * 0.2s);
+  }
+  .dipper-wrap[data-state="streaming-guarded"] .dipper-star {
+    fill: var(--amber);
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: starPulse 1.2s ease-in-out infinite;
+    animation-delay: calc(var(--i) * 0.14s);
+  }
+
+  .brand-text h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.015em;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .brand-tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid rgba(125, 211, 252, 0.22);
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 1px;
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 5px 10px;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--emerald);
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
+  }
+  .status-dot.warming { background: var(--accent); box-shadow: 0 0 8px rgba(125, 211, 252, 0.7); }
+  .status-dot.streaming { background: var(--accent); box-shadow: 0 0 8px rgba(125, 211, 252, 0.7); }
+  .status-dot.guarded { background: var(--amber); box-shadow: 0 0 8px rgba(251, 191, 36, 0.7); }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elev);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) {
+    background: #172235;
+    border-color: rgba(125, 211, 252, 0.4);
+  }
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+  .btn-primary {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(125, 211, 252, 0.42);
+    color: #e0f2fe;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.26);
+    border-color: rgba(125, 211, 252, 0.7);
+  }
+
+  /* Setup Bar */
+  .setup-bar {
+    margin-top: 10px;
+    padding: 10px 12px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .setup-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .ctrl {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ctrl label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
+  }
+  select, input[type="number"] {
+    background: var(--bg-input);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    outline: none;
+  }
+  select:focus, input[type="number"]:focus {
+    border-color: rgba(125, 211, 252, 0.6);
+  }
+  input[type="number"] { width: 76px; }
+
+  .divider-v {
+    width: 1px;
+    height: 20px;
+    background: var(--border);
+  }
+
+  .setup-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+  }
+
+  .warmup-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--accent);
+  }
+  .warmup-track {
+    width: 96px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.16);
+    overflow: hidden;
+    display: none;
+  }
+  .warmup-track.active { display: inline-block; }
+  .warmup-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #38bdf8, #34d399);
+    transition: width 0.12s linear;
+  }
+
+  /* Chat Area */
+  .chat-scroll {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 18px 2px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    scroll-behavior: smooth;
+  }
+  .chat-scroll::-webkit-scrollbar { width: 7px; }
+  .chat-scroll::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.2);
+    border-radius: 999px;
+  }
+
+  .welcome {
+    margin: auto;
+    max-width: 680px;
+    text-align: center;
+    padding: 28px 16px;
+  }
+  .welcome h2 {
+    margin: 0 0 8px;
+    font-size: 19px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .welcome p {
+    margin: 0 0 20px;
+    color: var(--text-muted);
+    font-size: 13.5px;
+  }
+  .starter-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    text-align: left;
+  }
+  @media (max-width: 640px) {
+    .starter-grid { grid-template-columns: 1fr; }
+  }
+  .starter {
+    padding: 11px 13px;
+    border-radius: 10px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .starter:hover {
+    border-color: rgba(125, 211, 252, 0.4);
+    background: var(--bg-card);
+  }
+  .starter-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    margin-bottom: 3px;
+  }
+  .starter-body {
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  /* Messages */
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .msg.user { align-items: flex-end; }
+  .msg.assistant { align-items: stretch; }
+
+  .msg-bubble {
+    border-radius: 12px;
+    padding: 12px 15px;
+    max-width: 100%;
+    overflow-wrap: break-word;
+  }
+  .msg.user .msg-bubble {
+    background: rgba(56, 189, 248, 0.11);
+    border: 1px solid rgba(125, 211, 252, 0.24);
+    max-width: 82%;
+    white-space: pre-wrap;
+  }
+  .msg.assistant .msg-bubble {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+  }
+
+  /* Markdown styling */
+  .md h1, .md h2, .md h3, .md h4 {
+    margin: 0.9em 0 0.45em;
+    font-weight: 600;
+    line-height: 1.35;
+    color: #f1f5f9;
+  }
+  .md h1:first-child, .md h2:first-child, .md h3:first-child, .md p:first-child { margin-top: 0; }
+  .md h1 { font-size: 17px; }
+  .md h2 { font-size: 15.5px; }
+  .md h3 { font-size: 14.5px; color: var(--star); }
+  .md p { margin: 0.55em 0; }
+  .md p:last-child { margin-bottom: 0; }
+  .md ul, .md ol { margin: 0.45em 0 0.65em; padding-left: 1.4em; }
+  .md li { margin: 0.22em 0; }
+  .md blockquote {
+    margin: 0.65em 0;
+    padding: 6px 12px;
+    border-left: 3px solid rgba(125, 211, 252, 0.45);
+    background: rgba(15, 23, 42, 0.55);
+    color: #cbd5e1;
+    border-radius: 0 6px 6px 0;
+  }
+  .md hr {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 12px 0;
+  }
+  .md code.inline-code {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(148, 163, 184, 0.14);
+    color: #e0f2fe;
+  }
+  .md .code-block {
+    margin: 0.75em 0;
+    border-radius: 9px;
+    border: 1px solid var(--border-strong);
+    background: #060911;
+    overflow: hidden;
+  }
+  .md .code-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 10px;
+    background: rgba(30, 41, 59, 0.55);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .md .copy-btn {
+    border: 1px solid var(--border-strong);
+    background: rgba(15, 23, 42, 0.8);
+    color: var(--text-muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .md .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+  .md pre {
+    margin: 0;
+    padding: 11px 13px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.52;
+    color: #dbeafe;
+  }
+  .md table {
+    border-collapse: collapse;
+    margin: 0.75em 0;
+    width: 100%;
+    font-size: 13px;
+  }
+  .md th, .md td {
+    border: 1px solid var(--border-strong);
+    padding: 6px 10px;
+    text-align: left;
+  }
+  .md th { background: rgba(30, 41, 59, 0.5); font-weight: 600; }
+
+  /* Math / LaTeX styling (100% offline) */
+  .math-display {
+    display: block;
+    margin: 0.75em 0;
+    padding: 10px 14px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: "Cambria Math", "STIX Two Math", Georgia, serif;
+    font-size: 15px;
+    text-align: center;
+    color: #f0f9ff;
+    overflow-x: auto;
+  }
+  .math-inline {
+    font-family: "Cambria Math", "STIX Two Math", Georgia, serif;
+    font-size: 14.5px;
+    color: #e0f2fe;
+    padding: 0 2px;
+  }
+  .math-frac {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    vertical-align: middle;
+    margin: 0 3px;
+    font-size: 0.88em;
+    line-height: 1.15;
+  }
+  .math-frac .num { border-bottom: 1px solid currentColor; padding: 0 3px 1px; }
+  .math-frac .den { padding: 1px 3px 0; }
+
+  /* Per-turn Telemetry Bar */
+  .telemetry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 7px 11px;
+    border-radius: 8px;
+    background: rgba(11, 17, 30, 0.86);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .tel-item b { color: var(--text); font-weight: 600; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .badge-exact { background: var(--emerald-soft); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.32); }
+  .badge-near { background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(125, 211, 252, 0.3); }
+  .badge-mild { background: rgba(96, 165, 250, 0.14); color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.32); }
+  .badge-mod { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+  .badge-high { background: var(--rose-soft); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.38); }
+  .badge-guard-on { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.34); }
+  .badge-guard-off { background: rgba(148, 163, 184, 0.1); color: var(--text-dim); border: 1px solid var(--border); }
+
+  /* Composer */
+  .composer-wrap {
+    padding: 12px 0 14px;
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .composer {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    padding: 8px 10px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    transition: border-color 0.15s ease;
+  }
+  .composer:focus-within {
+    border-color: rgba(125, 211, 252, 0.55);
+  }
+  textarea {
+    flex: 1 1 auto;
+    resize: none;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    min-height: 24px;
+    max-height: 160px;
+    padding: 2px 4px;
+  }
+  textarea::placeholder { color: var(--text-dim); }
+  .composer-hint {
+    margin-top: 6px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+
+  .cursor-blink {
+    display: inline-block;
+    width: 7px;
+    height: 14px;
+    background: var(--accent);
+    vertical-align: text-bottom;
+    margin-left: 2px;
+    animation: blink 0.9s step-end infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="dipper-wrap" id="dipperWrap" data-state="idle" title="Big Dipper (北斗七星) live engine indicator">
+        <!-- Authentic 7-star Big Dipper (Alkaid -> Mizar -> Alioth -> Megrez -> Phecda -> Merak -> Dubhe) -->
+        <svg class="dipper-svg" viewBox="0 0 112 36" aria-label="Big Dipper status indicator">
+          <polyline class="dipper-line" points="8,11 25,8 42,13 58,17 64,28 92,27 98,13 58,17" />
+          <circle class="dipper-star" id="star-0" style="--i:0" cx="8"  cy="11" r="2.1" />
+          <circle class="dipper-star" id="star-1" style="--i:1" cx="25" cy="8"  r="2.2" />
+          <circle class="dipper-star" id="star-2" style="--i:2" cx="42" cy="13" r="2.4" />
+          <circle class="dipper-star" id="star-3" style="--i:3" cx="58" cy="17" r="1.9" />
+          <circle class="dipper-star" id="star-4" style="--i:4" cx="64" cy="28" r="2.1" />
+          <circle class="dipper-star" id="star-5" style="--i:5" cx="92" cy="27" r="2.2" />
+          <circle class="dipper-star" id="star-6" style="--i:6" cx="98" cy="13" r="2.5" />
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>ConsteLLMation <span class="brand-tag">Raw BF16 · 0-Quant</span></h1>
+        <div class="brand-sub" id="brandSub">Qwen4-35B-A3B · 0 MiB extra Web UI VRAM</div>
+      </div>
+    </div>
+
+    <div class="header-right">
+      <div class="status-pill" id="headerStatus">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">connecting…</span>
+      </div>
+      <button class="btn" id="resetBtn" title="Clear conversation (keeps warm constellation cache)">New Chat</button>
+    </div>
+  </header>
+
+  <section class="setup-bar" aria-label="Engine configuration">
+    <div class="setup-controls">
+      <div class="ctrl">
+        <label for="presetSel">Preset</label>
+        <select id="presetSel">
+          <option value="auto">auto</option>
+          <option value="balanced">balanced</option>
+          <option value="turbo50">turbo50</option>
+          <option value="lossless">lossless</option>
+          <option value="sub1gb">sub1gb</option>
+        </select>
+      </div>
+
+      <div class="ctrl">
+        <label for="langSel">Language</label>
+        <select id="langSel">
+          <option value="auto">auto</option>
+          <option value="native">native</option>
+          <option value="en2ja">en2ja</option>
+        </select>
+      </div>
+
+      <div class="ctrl">
+        <label for="maxTokInput">Max Tokens</label>
+        <input type="number" id="maxTokInput" min="16" max="4096" step="64" value="1024">
+      </div>
+
+      <div class="divider-v"></div>
+
+      <div class="ctrl">
+        <label for="warmupSel">Warm-Up</label>
+        <select id="warmupSel">
+          <option value="general">general</option>
+          <option value="code">code</option>
+          <option value="math">math</option>
+          <option value="jp">jp</option>
+          <option value="last">last</option>
+        </select>
+        <button class="btn btn-primary" id="warmupBtn">Warm Cache</button>
+      </div>
+    </div>
+
+    <div class="setup-meta">
+      <span id="presetDesc">Loading hardware-adaptive preset…</span>
+      <div class="warmup-status" id="warmupStatus">
+        <span class="warmup-track" id="warmupTrack"><span class="warmup-fill" id="warmupFill"></span></span>
+        <span id="warmupText"></span>
+      </div>
+    </div>
+  </section>
+
+  <main class="chat-scroll" id="chatArea">
+    <div class="welcome" id="welcomeCard">
+      <h2>Zero-Quantization Raw BF16 MoE Inference</h2>
+      <p>
+        Every expert weight stays bit-exact BF16. Stream responses locally with live calibrated degradation telemetry,
+        constellation cache warming, and zero extra GPU VRAM overhead.
+      </p>
+      <div class="starter-grid">
+        <div class="starter" data-prompt="Python標準ライブラリのみで、TTL付きLRUキャッシュ `class TTLLRUCache` を実装してください。">
+          <div class="starter-title">Python Coding (en2ja passthrough)</div>
+          <div class="starter-body">TTL-enabled LRU cache with exact code preservation</div>
+        </div>
+        <div class="starter" data-prompt="10000から99999までの5桁の正の整数のうち、数字「7」を少なくとも1つ含むものは何個ありますか？途中計算を示してください。">
+          <div class="starter-title">Combinatorics Math</div>
+          <div class="starter-body">5-digit integers containing at least one "7"</div>
+        </div>
+        <div class="starter" data-prompt="取引先の株式会社ABCの山田部長宛に、来週火曜14時の打ち合わせを水曜14時へ変更する丁寧な敬語ビジネスメールを作成してください。">
+          <div class="starter-title">Native Japanese Keigo</div>
+          <div class="starter-body">Auto-routed to native Japanese generation</div>
+        </div>
+        <div class="starter" data-prompt="Explain why GPU memory bandwidth bottlenecks single-batch LLM decoding and how speculative tree verification amortizes weight reads.">
+          <div class="starter-title">Systems Architecture</div>
+          <div class="starter-body">Memory bandwidth roofline &amp; tree verification</div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="composer-wrap">
+    <div class="composer">
+      <textarea id="promptInput" rows="1" placeholder="Ask anything (Japanese or English)… Enter to send, Shift+Enter for newline"></textarea>
+      <button class="btn btn-primary" id="sendBtn">Send</button>
+    </div>
+    <div class="composer-hint">
+      <span id="hwLine">Localhost only · 127.0.0.1</span>
+      <span id="liveHint">Idle</span>
+    </div>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const chatArea = $("chatArea");
+  const welcomeCard = $("welcomeCard");
+  const promptInput = $("promptInput");
+  const sendBtn = $("sendBtn");
+  const resetBtn = $("resetBtn");
+  const presetSel = $("presetSel");
+  const langSel = $("langSel");
+  const maxTokInput = $("maxTokInput");
+  const warmupSel = $("warmupSel");
+  const warmupBtn = $("warmupBtn");
+  const presetDesc = $("presetDesc");
+  const warmupTrack = $("warmupTrack");
+  const warmupFill = $("warmupFill");
+  const warmupText = $("warmupText");
+  const dipperWrap = $("dipperWrap");
+  const statusDot = $("statusDot");
+  const statusText = $("statusText");
+  const hwLine = $("hwLine");
+  const liveHint = $("liveHint");
+
+  let appStatus = null;
+  let busy = false;
+  const presetsDescMap = {};
+
+  function escHtml(s) {
+    return s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatLatex(raw) {
+    let s = escHtml(raw.trim());
+    // Fractions \frac{a}{b} / \dfrac{a}{b}
+    for (let pass = 0; pass < 3; pass++) {
+      s = s.replace(/\\d?frac\{([^{}]+)\}\{([^{}]+)\}/g, '<span class="math-frac"><span class="num">$1</span><span class="den">$2</span></span>');
+    }
+    s = s.replace(/\\(?:text|mathrm|mathbf|operatorname)\{([^{}]*)\}/g, "$1");
+    s = s.replace(/\\mathbb\{R\}/g, "ℝ").replace(/\\mathbb\{N\}/g, "ℕ").replace(/\\mathbb\{Z\}/g, "ℤ");
+    s = s.replace(/\\sqrt\{([^{}]+)\}/g, "√($1)");
+    const sym = {
+      "\\times": "×", "\\cdot": "·", "\\div": "÷", "\\pm": "±",
+      "\\le": "≤", "\\leq": "≤", "\\ge": "≥", "\\geq": "≥", "\\neq": "≠", "\\approx": "≈", "\\equiv": "≡",
+      "\\infty": "∞", "\\sum": "∑", "\\prod": "∏", "\\int": "∫", "\\partial": "∂",
+      "\\to": "→", "\\rightarrow": "→", "\\leftarrow": "←", "\\Rightarrow": "⇒", "\\iff": "⇔",
+      "\\in": "∈", "\\notin": "∉", "\\subset": "⊂", "\\cup": "∪", "\\cap": "∩",
+      "\\alpha": "α", "\\beta": "β", "\\gamma": "γ", "\\delta": "δ", "\\Delta": "Δ",
+      "\\epsilon": "ε", "\\theta": "θ", "\\lambda": "λ", "\\mu": "μ", "\\pi": "π",
+      "\\sigma": "σ", "\\Sigma": "Σ", "\\tau": "τ", "\\phi": "φ", "\\omega": "ω", "\\Omega": "Ω",
+      "\\odot": "⊙", "\\bigl": "", "\\bigr": "", "\\left": "", "\\right": "", "\\,": " ", "\\;": " ", "\\!": ""
+    };
+    for (const [k, v] of Object.entries(sym)) {
+      s = s.split(k).join(v);
+    }
+    s = s.replace(/\^\{([^{}]+)\}/g, "<sup>$1</sup>").replace(/\^([A-Za-z0-9])/g, "<sup>$1</sup>");
+    s = s.replace(/_\{([^{}]+)\}/g, "<sub>$1</sub>").replace(/_([A-Za-z0-9])/g, "<sub>$1</sub>");
+    return s;
+  }
+
+  function renderInline(line) {
+    const tokens = [];
+    const stash = (html) => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `\u0001T${idx}\u0002`;
+    };
+    let s = line;
+    // Inline code first
+    s = s.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code class="inline-code">${escHtml(code)}</code>`));
+    // Inline math $...$ and \(...\)
+    s = s.replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (_, m) => stash(`<span class="math-inline">${formatLatex(m)}</span>`));
+    s = s.replace(/\\\((.+?)\\\)/g, (_, m) => stash(`<span class="math-inline">${formatLatex(m)}</span>`));
+    s = escHtml(s);
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, "$1<em>$2</em>");
+    s = s.replace(/\u0001T(\d+)\u0002/g, (_, i) => tokens[Number(i)]);
+    return s;
+  }
+
+  function renderMarkdown(src) {
+    if (!src) return "";
+    const blocks = [];
+    const stashBlock = (html) => {
+      const idx = blocks.length;
+      blocks.push(html);
+      return `\n\u0001B${idx}\u0002\n`;
+    };
+
+    let text = src.replace(/\r\n/g, "\n");
+    // Fenced code blocks (closed or still-streaming unclosed)
+    text = text.replace(/```([A-Za-z0-9_+-]*)[ \t]*\n([\s\S]*?)(?:```|$)/g, (_, lang, code) => {
+      const cleanLang = (lang || "text").trim();
+      const rawCode = code.replace(/\n$/, "");
+      return stashBlock(
+        `<div class="code-block">` +
+        `<div class="code-header"><span>${escHtml(cleanLang)}</span>` +
+        `<button class="copy-btn" type="button" data-copy="1">Copy</button></div>` +
+        `<pre><code>${escHtml(rawCode)}</code></pre></div>`
+      );
+    });
+
+    // Display math blocks $$...$$ and \[...\]
+    text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, m) => stashBlock(`<div class="math-display">${formatLatex(m)}</div>`));
+    text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, m) => stashBlock(`<div class="math-display">${formatLatex(m)}</div>`));
+
+    const lines = text.split("\n");
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const ln = lines[i];
+      const trimmed = ln.trim();
+      if (!trimmed) { i++; continue; }
+
+      const bm = trimmed.match(/^\u0001B(\d+)\u0002$/);
+      if (bm) { out.push(blocks[Number(bm[1])]); i++; continue; }
+
+      // Heading
+      const hm = ln.match(/^(#{1,4})\s+(.*)$/);
+      if (hm) {
+        const lvl = hm[1].length;
+        out.push(`<h${lvl}>${renderInline(hm[2])}</h${lvl}>`);
+        i++; continue;
+      }
+
+      // Horizontal rule
+      if (/^([-*_]){3,}\s*$/.test(trimmed)) {
+        out.push("<hr>");
+        i++; continue;
+      }
+
+      // Blockquote
+      if (/^>\s?/.test(trimmed)) {
+        const bq = [];
+        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+          bq.push(renderInline(lines[i].trim().replace(/^>\s?/, "")));
+          i++;
+        }
+        out.push(`<blockquote>${bq.join("<br>")}</blockquote>`);
+        continue;
+      }
+
+      // Markdown table
+      if (ln.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+        const splitRow = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const headers = splitRow(ln);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+          rows.push(splitRow(lines[i]));
+          i++;
+        }
+        let tbl = "<table><thead><tr>" + headers.map((h) => `<th>${renderInline(h)}</th>`).join("") + "</tr></thead><tbody>";
+        for (const r of rows) {
+          tbl += "<tr>" + r.map((c) => `<td>${renderInline(c)}</td>`).join("") + "</tr>";
+        }
+        tbl += "</tbody></table>";
+        out.push(tbl);
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*+]\s+/.test(ln)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          items.push(`<li>${renderInline(lines[i].replace(/^\s*[-*+]\s+/, ""))}</li>`);
+          i++;
+        }
+        out.push(`<ul>${items.join("")}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(ln)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(`<li>${renderInline(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+          i++;
+        }
+        out.push(`<ol>${items.join("")}</ol>`);
+        continue;
+      }
+
+      // Paragraph
+      const para = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^\u0001B\d+\u0002$/.test(lines[i].trim()) &&
+        !/^(#{1,4})\s+/.test(lines[i]) &&
+        !/^\s*[-*+]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^>\s?/.test(lines[i].trim())
+      ) {
+        para.push(renderInline(lines[i]));
+        i++;
+      }
+      out.push(`<p>${para.join("<br>")}</p>`);
+    }
+    return out.join("\n");
+  }
+
+  // Copy button delegation
+  chatArea.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".copy-btn");
+    if (!btn) return;
+    const pre = btn.closest(".code-block")?.querySelector("pre code");
+    if (!pre) return;
+    const txt = pre.textContent || "";
+    const done = () => {
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(done).catch(() => {});
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); done(); } catch (_) {}
+      document.body.removeChild(ta);
+    }
+  });
+
+  function updateDipper(mode, cacheRatio) {
+    dipperWrap.setAttribute("data-state", mode);
+    const litCount = Math.max(1, Math.min(7, Math.round((cacheRatio || 0) * 7)));
+    for (let i = 0; i < 7; i++) {
+      const el = $(`star-${i}`);
+      if (!el) continue;
+      if (mode === "idle") {
+        el.classList.toggle("lit", i < litCount);
+      } else {
+        el.classList.add("lit");
+      }
+    }
+    statusDot.className = "status-dot" + (
+      mode === "warming" ? " warming" :
+      mode === "streaming-guarded" ? " guarded" :
+      mode.startsWith("streaming") ? " streaming" : ""
+    );
+  }
+
+  function applyStatusToUI(st) {
+    appStatus = st;
+    if (Array.isArray(st.presets_meta)) {
+      for (const p of st.presets_meta) presetsDescMap[p.id] = p.description;
+    }
+    presetSel.value = st.preset.requested;
+    langSel.value = st.config.lang_mode;
+    maxTokInput.value = st.config.max_new_tokens;
+
+    const req = st.preset.requested;
+    const res = st.preset.resolved;
+    const desc = presetsDescMap[req] || presetsDescMap[res] || "";
+    presetDesc.textContent = req === "auto" ? `auto -> ${res}: ${desc}` : `${res}: ${desc}`;
+
+    const c = st.cache;
+    const m = st.memory;
+    const ratio = c.tier1_used / Math.max(1, c.tier1_cap);
+    const smiStr = m.nvidia_smi_delta_mib != null ? `+${Math.round(m.nvidia_smi_delta_mib)} MiB` : `${Math.round(m.torch_max_alloc_mib)} MiB`;
+    statusText.textContent = `${res} · ${smiStr} VRAM · T1 ${c.tier1_used}/${c.tier1_cap}`;
+
+    const hw = st.hardware;
+    hwLine.textContent = `127.0.0.1 · ${hw.total_vram_gib} GiB VRAM · ${hw.total_ram_gib} GiB RAM · RSS ${m.process_rss_gib.toFixed(2)} GiB · ${st.preset.vram_mode}`;
+
+    if (!busy) {
+      updateDipper("idle", ratio);
+      liveHint.textContent = st.preset.is_exact ? "Idle · 100% Bit-Exact" : `Idle · cov=${st.config.ssd_skip_cov}`;
+    }
+  }
+
+  async function fetchStatus() {
+    const r = await fetch("/api/status");
+    const st = await r.json();
+    applyStatusToUI(st);
+  }
+
+  function setBusy(v) {
+    busy = v;
+    sendBtn.disabled = v;
+    warmupBtn.disabled = v;
+    presetSel.disabled = v;
+    langSel.disabled = v;
+    maxTokInput.disabled = v;
+    resetBtn.disabled = v;
+  }
+
+  async function postConfigure(patch) {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/configure", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        liveHint.textContent = data.error || "Configure failed";
+        return;
+      }
+      if (data.status) applyStatusToUI(data.status);
+      if (data.note) liveHint.textContent = data.note;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  presetSel.addEventListener("change", () => postConfigure({ preset: presetSel.value }));
+  langSel.addEventListener("change", () => postConfigure({ lang_mode: langSel.value }));
+  maxTokInput.addEventListener("change", () => {
+    const val = Math.max(16, Math.min(4096, Number(maxTokInput.value) || 1024));
+    maxTokInput.value = val;
+    postConfigure({ max_new_tokens: val });
+  });
+
+  async function consumeSSE(response, handlers) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let sep;
+      while ((sep = buf.indexOf("\n\n")) !== -1) {
+        const rawEvt = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        let evtName = "message";
+        const dataLines = [];
+        for (const line of rawEvt.split("\n")) {
+          if (line.startsWith("event:")) evtName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length && handlers[evtName]) {
+          try {
+            handlers[evtName](JSON.parse(dataLines.join("\n")));
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  warmupBtn.addEventListener("click", async () => {
+    if (busy) return;
+    const prof = warmupSel.value;
+    setBusy(true);
+    updateDipper("warming", 0);
+    warmupTrack.classList.add("active");
+    warmupFill.style.width = "4%";
+    warmupText.textContent = `warming ${prof}…`;
+    liveHint.textContent = `Warming constellation profile: ${prof}`;
+
+    try {
+      const resp = await fetch("/api/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profile: prof }),
+      });
+      await consumeSSE(resp, {
+        progress: (d) => {
+          warmupFill.style.width = `${Math.min(100, d.pct)}%`;
+          warmupText.textContent = `${d.done.toLocaleString()}/${d.total.toLocaleString()} stars (${d.elapsed_s.toFixed(1)}s)`;
+        },
+        done: (d) => {
+          const s = d.stats;
+          warmupFill.style.width = "100%";
+          const l1 = s.gpu_l1_loaded ? ` + ${s.gpu_l1_loaded} L1` : "";
+          warmupText.textContent = `${s.profile}: ${s.stars_loaded.toLocaleString()} stars${l1} in ${s.total_elapsed_s.toFixed(2)}s`;
+          if (d.status) applyStatusToUI(d.status);
+          setTimeout(() => warmupTrack.classList.remove("active"), 1800);
+        },
+        error: (d) => {
+          warmupText.textContent = `error: ${d.error}`;
+          warmupTrack.classList.remove("active");
+        },
+      });
+    } catch (err) {
+      warmupText.textContent = `error: ${err}`;
+      warmupTrack.classList.remove("active");
+    } finally {
+      setBusy(false);
+      if (appStatus) applyStatusToUI(appStatus);
+    }
+  });
+
+  resetBtn.addEventListener("click", async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await fetch("/api/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const data = await r.json();
+      chatArea.innerHTML = "";
+      chatArea.appendChild(welcomeCard);
+      welcomeCard.style.display = "";
+      if (data.status) applyStatusToUI(data.status);
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  function buildTelemetryHTML(t) {
+    const deg = t.degradation || {};
+    const tier = deg.tier || "EXACT";
+    const badgeCls =
+      tier === "EXACT" ? "badge-exact" :
+      tier === "NEAR-LOSSLESS" ? "badge-near" :
+      tier === "MILD" ? "badge-mild" :
+      tier === "MODERATE" ? "badge-mod" : "badge-high";
+    const badgeLabel = deg.is_exact ? "0.0% EXACT" : `${tier} · drop ${deg.drop_pct}%`;
+
+    const g = t.guard || {};
+    const guardOn = (g.engaged_passes || 0) > 0;
+    const guardHtml = g.enabled
+      ? (guardOn
+          ? `<span class="badge badge-guard-on">guard=ON (${g.engaged_passes}/${g.total_passes})</span>`
+          : `<span class="badge badge-guard-off">guard=OFF</span>`)
+      : `<span class="badge badge-guard-off">guard=OFF</span>`;
+
+    const vramStr = t.vram.nvidia_smi_delta_mib != null
+      ? `+${Math.round(t.vram.nvidia_smi_delta_mib)} MiB`
+      : `${Math.round(t.vram.torch_max_alloc_mib)} MiB`;
+    const t1Pct = (t.cache.tier1_hit_rate * 100).toFixed(1);
+    const l1Part = t.cache.gpu_l1_hit_rate > 0 ? ` · L1 ${(t.cache.gpu_l1_hit_rate * 100).toFixed(0)}%` : "";
+
+    return [
+      `<span class="tel-item"><b>${t.eff_jp_tok_s.toFixed(1)}</b> eff jp/s <span style="color:var(--text-dim)">(eng ${t.eng_tok_s.toFixed(1)})</span></span>`,
+      `<span class="tel-item">TTFT <b>${t.ttft_s.toFixed(2)}s</b></span>`,
+      `<span class="tel-item">τ <b>${t.mean_tau.toFixed(2)}</b></span>`,
+      `<span class="badge ${badgeCls}">${escHtml(badgeLabel)}</span>`,
+      guardHtml,
+      `<span class="tel-item">VRAM <b>${vramStr}</b></span>`,
+      `<span class="tel-item">RAM T1 <b>${t1Pct}%</b>${l1Part}</span>`,
+    ].join("");
+  }
+
+  async function sendPrompt(text) {
+    const prompt = (text ?? promptInput.value).trim();
+    if (!prompt || busy) return;
+    promptInput.value = "";
+    promptInput.style.height = "auto";
+    welcomeCard.style.display = "none";
+
+    // Render user bubble
+    const userEl = document.createElement("div");
+    userEl.className = "msg user";
+    userEl.innerHTML = `<div class="msg-bubble"></div>`;
+    userEl.querySelector(".msg-bubble").textContent = prompt;
+    chatArea.appendChild(userEl);
+
+    // Render assistant placeholder
+    const asstEl = document.createElement("div");
+    asstEl.className = "msg assistant";
+    const bubble = document.createElement("div");
+    bubble.className = "msg-bubble md";
+    bubble.innerHTML = `<span class="cursor-blink"></span>`;
+    const telBar = document.createElement("div");
+    telBar.className = "telemetry";
+    telBar.textContent = "Prefilling & routing experts…";
+    asstEl.appendChild(bubble);
+    asstEl.appendChild(telBar);
+    chatArea.appendChild(asstEl);
+    chatArea.scrollTop = chatArea.scrollHeight;
+
+    setBusy(true);
+    let rawText = "";
+    let isExactTurn = appStatus?.preset?.is_exact || false;
+    updateDipper(isExactTurn ? "streaming-exact" : "streaming", 1);
+    liveHint.textContent = "Streaming…";
+
+    try {
+      const resp = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt,
+          lang_mode: langSel.value,
+          max_new_tokens: Number(maxTokInput.value) || 1024,
+        }),
+      });
+      await consumeSSE(resp, {
+        start: (d) => {
+          isExactTurn = !!d.is_exact;
+          updateDipper(isExactTurn ? "streaming-exact" : "streaming", 1);
+          telBar.textContent = `Streaming (${d.preset} · ${d.resolved_lang_mode})…`;
+        },
+        token: (d) => {
+          rawText += d.text;
+          bubble.innerHTML = renderMarkdown(rawText) + `<span class="cursor-blink"></span>`;
+          chatArea.scrollTop = chatArea.scrollHeight;
+        },
+        progress: (d) => {
+          const mode = d.guard_active ? "streaming-guarded" : (d.is_exact ? "streaming-exact" : "streaming");
+          updateDipper(mode, 1);
+          const gStr = d.guard_active ? " · guard=ON" : "";
+          liveHint.textContent = `${d.tok_s} tok/s · drop ${d.drop_pct}%${gStr}`;
+        },
+        done: (d) => {
+          bubble.innerHTML = renderMarkdown(d.output_text || rawText);
+          telBar.innerHTML = buildTelemetryHTML(d.telemetry);
+          if (d.status) applyStatusToUI(d.status);
+          chatArea.scrollTop = chatArea.scrollHeight;
+        },
+        error: (d) => {
+          bubble.innerHTML = `<p style="color:var(--rose)">Error: ${escHtml(d.error || "Unknown error")}</p>`;
+          telBar.textContent = "Generation failed";
+        },
+      });
+    } catch (err) {
+      bubble.innerHTML = `<p style="color:var(--rose)">Connection error: ${escHtml(String(err))}</p>`;
+      telBar.textContent = "Disconnected";
+    } finally {
+      setBusy(false);
+      if (appStatus) applyStatusToUI(appStatus);
+    }
+  }
+
+  sendBtn.addEventListener("click", () => sendPrompt());
+  promptInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      sendPrompt();
+    }
+  });
+  promptInput.addEventListener("input", () => {
+    promptInput.style.height = "auto";
+    promptInput.style.height = Math.min(160, promptInput.scrollHeight) + "px";
+  });
+
+  document.querySelectorAll(".starter").forEach((el) => {
+    el.addEventListener("click", () => {
+      const p = el.getAttribute("data-prompt");
+      if (p) sendPrompt(p);
+    });
+  });
+
+  fetchStatus().catch(() => {
+    statusText.textContent = "offline";
+  });
+})();
+</script>
+</body>
+</html>
