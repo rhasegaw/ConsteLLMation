@@ -264,11 +264,25 @@
     align-items: center;
     gap: 6px;
   }
+  .ctrl-quiet {
+    margin-left: auto;
+    opacity: 0.78;
+    transition: opacity 0.15s ease;
+  }
+  .ctrl-quiet:hover, .ctrl-quiet:focus-within { opacity: 1; }
   .ctrl label {
     font-size: 11.5px;
     font-weight: 500;
     color: var(--text-muted);
     letter-spacing: 0.02em;
+  }
+  .ctrl-quiet label {
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .ctrl-quiet select {
+    font-size: 11.5px;
+    color: var(--text-muted);
   }
   select, input[type="number"] {
     background: var(--bg-input);
@@ -626,7 +640,7 @@
 <div class="app">
   <header>
     <div class="brand">
-      <div class="dipper-wrap" id="dipperWrap" data-state="idle" title="Big Dipper (北斗七星) live engine indicator">
+      <div class="dipper-wrap" id="dipperWrap" data-state="idle" title="Big Dipper live engine indicator">
         <!-- Authentic 7-star Big Dipper (Alkaid -> Mizar -> Alioth -> Megrez -> Phecda -> Merak -> Dubhe) -->
         <svg class="dipper-svg" viewBox="0 0 112 36" aria-label="Big Dipper status indicator">
           <polyline class="dipper-line" points="8,11 25,8 42,13 58,17 64,28 92,27 98,13 58,17" />
@@ -668,15 +682,6 @@
       </div>
 
       <div class="ctrl">
-        <label for="langSel">Output</label>
-        <select id="langSel">
-          <option value="native" selected>Direct (EN/JP — No Translation)</option>
-          <option value="auto">Auto (EN direct / JP tech → fast EN→JA)</option>
-          <option value="en2ja">Force EN → JA Translate</option>
-        </select>
-      </div>
-
-      <div class="ctrl">
         <label for="maxTokInput">Max Tokens</label>
         <input type="number" id="maxTokInput" min="16" max="4096" step="64" value="1024">
       </div>
@@ -689,10 +694,19 @@
           <option value="general">general</option>
           <option value="code">code</option>
           <option value="math">math</option>
-          <option value="jp">jp</option>
           <option value="last">last</option>
+          <option value="jp">jp (optional)</option>
         </select>
         <button class="btn btn-primary" id="warmupBtn">Warm Cache</button>
+      </div>
+
+      <div class="ctrl ctrl-quiet" title="Optional CPU EN-&gt;JA translation add-on (Direct by default)">
+        <label for="langSel">Output</label>
+        <select id="langSel">
+          <option value="native" selected>Direct (Default)</option>
+          <option value="auto">Auto (JP tech EN-&gt;JA)</option>
+          <option value="en2ja">EN-&gt;JA Translate</option>
+        </select>
       </div>
     </div>
 
@@ -713,17 +727,17 @@
         constellation cache warming, and zero extra GPU VRAM overhead.
       </p>
       <div class="starter-grid">
-        <div class="starter" data-prompt="Python標準ライブラリのみで、TTL付きLRUキャッシュ `class TTLLRUCache` を実装してください。">
-          <div class="starter-title">Python Coding (en2ja passthrough)</div>
-          <div class="starter-body">TTL-enabled LRU cache with exact code preservation</div>
+        <div class="starter" data-prompt="Write a thread-safe TTL-enabled LRU cache class TTLLRUCache using only the Python standard library.">
+          <div class="starter-title">Python Coding</div>
+          <div class="starter-body">Thread-safe TTL-enabled LRU cache using Python stdlib</div>
         </div>
-        <div class="starter" data-prompt="10000から99999までの5桁の正の整数のうち、数字「7」を少なくとも1つ含むものは何個ありますか？途中計算を示してください。">
+        <div class="starter" data-prompt="How many 5-digit positive integers from 10000 to 99999 contain at least one digit 7? Show the derivation step by step.">
           <div class="starter-title">Combinatorics Math</div>
-          <div class="starter-body">5-digit integers containing at least one "7"</div>
+          <div class="starter-body">5-digit integers containing at least one &quot;7&quot;</div>
         </div>
-        <div class="starter" data-prompt="取引先の株式会社ABCの山田部長宛に、来週火曜14時の打ち合わせを水曜14時へ変更する丁寧な敬語ビジネスメールを作成してください。">
-          <div class="starter-title">Native Japanese Keigo</div>
-          <div class="starter-body">Auto-routed to native Japanese generation</div>
+        <div class="starter" data-prompt="Refactor the following Python RingBuffer class by adding type annotations, docstrings, and a clear() method while keeping all existing method names and logic exact:&#10;&#10;```python&#10;class RingBuffer:&#10;    def __init__(self, capacity):&#10;        if capacity &lt;= 0:&#10;            raise ValueError(&quot;capacity must be positive&quot;)&#10;        self._buf = [None] * capacity&#10;        self._head = 0&#10;        self._size = 0&#10;&#10;    def append(self, item):&#10;        idx = (self._head + self._size) % len(self._buf)&#10;        if self._size == len(self._buf):&#10;            self._head = (self._head + 1) % len(self._buf)&#10;        else:&#10;            self._size += 1&#10;        self._buf[idx] = item&#10;&#10;    def popleft(self):&#10;        if self._size == 0:&#10;            raise IndexError(&quot;pop from an empty RingBuffer&quot;)&#10;        item = self._buf[self._head]&#10;        self._buf[self._head] = None&#10;        self._head = (self._head + 1) % len(self._buf)&#10;        self._size -= 1&#10;        return item&#10;&#10;    def __len__(self):&#10;        return self._size&#10;```">
+          <div class="starter-title">Code Refactor (Fast PLD)</div>
+          <div class="starter-body">Add type annotations, docstrings, and clear() to RingBuffer</div>
         </div>
         <div class="starter" data-prompt="Explain why GPU memory bandwidth bottlenecks single-batch LLM decoding and how speculative tree verification amortizes weight reads.">
           <div class="starter-title">Systems Architecture</div>
@@ -735,7 +749,7 @@
 
   <footer class="composer-wrap">
     <div class="composer">
-      <textarea id="promptInput" rows="1" placeholder="Ask anything (Japanese or English)… Enter to send, Shift+Enter for newline"></textarea>
+      <textarea id="promptInput" rows="1" placeholder="Ask anything... Enter to send, Shift+Enter for newline"></textarea>
       <button class="btn btn-primary" id="sendBtn">Send</button>
     </div>
     <div class="composer-hint">
@@ -1182,8 +1196,13 @@
     const t1Pct = (t.cache.tier1_hit_rate * 100).toFixed(1);
     const l1Part = t.cache.gpu_l1_hit_rate > 0 ? ` · L1 ${(t.cache.gpu_l1_hit_rate * 100).toFixed(0)}%` : "";
 
+    const usedEn2Ja = t.used_translation === true || t.resolved_lang_mode === "en2ja";
+    const speedHtml = usedEn2Ja
+      ? `<span class="tel-item"><b>${t.eff_jp_tok_s.toFixed(1)}</b> eff jp tok/s <span style="color:var(--text-dim)">(eng ${t.eng_tok_s.toFixed(1)} tok/s)</span></span>`
+      : `<span class="tel-item"><b>${(t.tok_s != null ? t.tok_s : t.eng_tok_s).toFixed(1)}</b> tok/s</span>`;
+
     return [
-      `<span class="tel-item"><b>${t.eff_jp_tok_s.toFixed(1)}</b> eff jp/s <span style="color:var(--text-dim)">(eng ${t.eng_tok_s.toFixed(1)})</span></span>`,
+      speedHtml,
       `<span class="tel-item">TTFT <b>${t.ttft_s.toFixed(2)}s</b></span>`,
       `<span class="tel-item">τ <b>${t.mean_tau.toFixed(2)}</b></span>`,
       `<span class="badge ${badgeCls}">${escHtml(badgeLabel)}</span>`,
@@ -1241,7 +1260,9 @@
         start: (d) => {
           isExactTurn = !!d.is_exact;
           updateDipper(isExactTurn ? "streaming-exact" : "streaming", 1);
-          telBar.textContent = `Streaming (${d.preset} · ${d.resolved_lang_mode})…`;
+          telBar.textContent = d.resolved_lang_mode === "en2ja"
+            ? `Streaming (${d.preset} · EN->JA)…`
+            : `Streaming (${d.preset})…`;
         },
         token: (d) => {
           rawText += d.text;

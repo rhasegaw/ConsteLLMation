@@ -9,19 +9,19 @@ Hardware-Adaptive Pure Accelerator Presets (`--preset`):
   - `lossless` : 100% bit-exact BF16 (`cov=1.0`, `max_k=8`, `m=512`, `lang=native`, `zero_stall=False`).
   - `sub1gb`   : Strict `< 1,024 MiB` `nvidia-smi` VRAM layer-streaming mode + safe balanced acceleration.
 
-Output / Language Modes (`--lang-mode`):
-  - `native` (`direct`) : Direct (EN/JP — No Translation) [default; zero translator RAM/startup cost]
-  - `auto`              : EN direct / casual JP direct / JP coding, math & tech -> fast EN->JA
-  - `en2ja`             : Force EN -> JA Translate (CPU CTranslate2 INT8, 0 MiB GPU VRAM)
+Output / Translation Modes (`--lang-mode` / `--lang`):
+  - `native` (`direct`) : Direct output [default; zero translator RAM/startup cost]
+  - `auto`              : Optional EN->JA translation for Japanese technical prompts
+  - `en2ja`             : Optional EN->JA translation (CPU CTranslate2 INT8, 0 MiB GPU VRAM)
 
 Interactive Startup, Local Web UI & Live Commands:
   - `constellmation serve` / `python -m src.cli serve` : Local Big Dipper Web UI (0 MiB extra VRAM)
-  - `--warmup off|general|code|math|jp|last`           : ~5-8s hot-expert RAM pre-load (fills ~87% Tier-1)
+  - `--warmup off|general|code|math|last|jp`           : ~5-8s hot-expert RAM pre-load (fills ~87% Tier-1)
   - `--wizard` / `--no-wizard`                         : Optional 3-line startup menu (Enter = defaults)
-  - In-chat REPL slash commands                        : `/warmup`, `/preset`, `/lang`, `/stats`, `/help`, `/quit`
+  - In-chat REPL slash commands                        : `/preset`, `/warmup`, `/lang`, `/stats`, `/help`, `/quit`
 
 Usage:
-  constellmation --prompt "PythonでスレッドセーフなLRUキャッシュを実装して" --preset auto
+  constellmation --prompt "Write a thread-safe LRU cache in Python" --preset auto
   constellmation --interactive
   constellmation serve --preset balanced
 """
@@ -209,7 +209,7 @@ def _c(code: str, text: str) -> str:
 
 
 def format_dipper_banner(subtitle: str = "Qwen4-35B-A3B · Raw BF16 · Zero Quantization") -> str:
-    """Compact 7-star Big Dipper (北斗七星) CLI banner matching the local Web UI."""
+    """Compact 7-star Big Dipper CLI banner matching the local Web UI."""
     enc = (getattr(sys.stdout, "encoding", None) or "").lower()
     star = "★" if "utf" in enc else "*"
     s = _c("96", star)
@@ -374,9 +374,18 @@ def run_single_turn(
             guard_str = f" | guard=HARD({g_hard}/{g_tot}{g_reason})"
         else:
             guard_str = f" | guard=SOFT({g_eng}/{g_tot}{g_reason})"
+    if use_en2ja:
+        speed_str = (
+            f"[Speed] {eff_jp_tok_s:.2f} eff jp tok/s (eng {gen_res['decode_tok_s']:.2f} tok/s | "
+            f"tau {gen_res['mean_tau']:.2f} | TTFT {ttft_s:.2f}s)"
+        )
+    else:
+        speed_str = (
+            f"[Speed] {gen_res['decode_tok_s']:.2f} tok/s "
+            f"(tau {gen_res['mean_tau']:.2f} | TTFT {ttft_s:.2f}s)"
+        )
     footer = (
-        f"[Speed] {eff_jp_tok_s:.2f} eff jp tok/s (eng {gen_res['decode_tok_s']:.2f} tok/s | "
-        f"tau {gen_res['mean_tau']:.2f} | TTFT {ttft_s:.2f}s) | "
+        f"{speed_str} | "
         f"[Degradation] {deg['summary_str']}{guard_str}\n"
         f"[Engine] {mode_tag} | VRAM {vram['torch_max_alloc_mib']:.1f} MiB ({smi_str}) | "
         f"RAM {ram_hit_pct:.1f}% ({l1_str}T1 {cache['tier1_hit_rate']*100:.0f}%/T2 {cache['tier2_hit_rate']*100:.0f}%) | "
@@ -386,9 +395,11 @@ def run_single_turn(
         print(footer)
 
     return {
-        "resolved_lang_mode": resolved_lang,
+        "resolved_lang_mode": resolved_lang if use_en2ja else "native",
+        "used_translation": bool(use_en2ja),
         "english_text": gen_res["generated_text"],
         "output_text": final_text,
+        "tok_s": round(float(gen_res["decode_tok_s"]), 3),
         "eff_ja_tokens": eff_ja_tokens,
         "eff_jp_tok_s": round(eff_jp_tok_s, 3),
         "ttft_s": round(ttft_s, 4),
@@ -550,7 +561,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--warmup",
-        choices=["off", "general", "code", "math", "jp", "last"],
+        choices=["off", "general", "code", "math", "last", "jp"],
         default=None,
         help="Hot-expert RAM pre-load (~5-8s so Turn 1 starts fast; default: off for scripts, general in wizard)",
     )
@@ -569,9 +580,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--vram-mode", choices=["sub1gb", "resident"], default=None)
     p.add_argument(
         "--lang-mode",
+        "--lang",
+        dest="lang_mode",
         choices=["native", "direct", "auto", "en2ja"],
         default=None,
-        help="Output mode: native/direct (EN/JP direct, no translation [default]), auto (EN direct / JP tech -> fast EN->JA), en2ja (Force EN->JA)",
+        help="Output mode: native/direct (Direct output, default), auto (optional JP tech EN->JA), en2ja (optional EN->JA)",
     )
     p.add_argument("--spec-mode", choices=["tree", "linear", "off"], default=None)
     p.add_argument("--tree-k", type=str, default=None, help="auto | 4 | 8 | 10 | 12 | 16")
@@ -624,19 +637,8 @@ def run_startup_wizard(
     default_warmup: str = "general",
     default_preset: str = "auto",
 ) -> dict[str, str]:
-    """Compact interactive startup setup (pressing Enter accepts smart defaults!)."""
-    print("\n" + format_dipper_banner("Startup Setup (Enter = smart defaults)"))
-    print("=== ConsteLLMation Startup Setup (Enter = default) ===")
-    lang_map = {
-        "1": "native",
-        "direct": "native",
-        "native": "native",
-        "2": "auto",
-        "auto": "auto",
-        "3": "en2ja",
-        "en2ja": "en2ja",
-    }
-    warm_map = {"1": "general", "2": "code", "3": "math", "4": "jp", "5": "last", "6": "off"}
+    """Compact English-first interactive startup setup (pressing Enter accepts defaults)."""
+    print("\n" + format_dipper_banner("Startup Setup (Enter = defaults)"))
     preset_map = {
         "1": "auto",
         "auto": "auto",
@@ -650,27 +652,43 @@ def run_startup_wizard(
         "5": "sub1gb",
         "sub1gb": "sub1gb",
     }
+    warm_map = {
+        "1": "general",
+        "2": "code",
+        "3": "math",
+        "4": "last",
+        "5": "off",
+        "6": "jp",
+    }
+    lang_map = {
+        "1": "native",
+        "direct": "native",
+        "native": "native",
+        "2": "auto",
+        "auto": "auto",
+        "3": "en2ja",
+        "en2ja": "en2ja",
+    }
 
-    lang_choice = _pick_option(
-        "  Output  [1=Direct (EN/JP - No Translation, default), 2=Auto (EN direct / JP tech -> fast EN->JA), 3=Force EN->JA Translate] (default 1): ",
-        lang_map,
-        normalize_lang_mode(default_lang),
-    )
-    print("  Warm-Up: pre-loads hot experts into RAM (~5-8s) so Turn 1 starts fast.")
-    warmup_choice = _pick_option(
-        "  Warm-Up [1=general (recommended), 2=code, 3=math, 4=jp, 5=last, 6=off] (default 1): ",
-        warm_map,
-        default_warmup,
-    )
     preset_choice = _pick_option(
-        "  Preset  [1=Auto (Match this PC), 2=Balanced (Recommended - Fast & accurate), 3=Turbo (Max speed, 2-stage auto-guard), 4=Lossless (100% bit-exact BF16), 5=Sub-1GB VRAM (<1 GB GPU)] (default 1): ",
+        "  Preset  [1=Auto (Match this PC), 2=Balanced (Recommended), 3=Turbo (Max speed), 4=Lossless (Bit-exact BF16), 5=Sub-1GB] (default 1): ",
         preset_map,
         default_preset,
     )
+    warmup_choice = _pick_option(
+        "  Warm-Up [1=general (recommended), 2=code, 3=math, 4=last, 5=off, 6=jp] (default 1): ",
+        warm_map,
+        default_warmup,
+    )
+    lang_choice = _pick_option(
+        "  Output  [1=Direct (default), 2=Auto (optional EN->JA), 3=EN->JA] (default 1): ",
+        lang_map,
+        normalize_lang_mode(default_lang),
+    )
     return {
-        "lang_mode": lang_choice,
-        "warmup": warmup_choice,
         "preset": preset_choice,
+        "warmup": warmup_choice,
+        "lang_mode": lang_choice,
     }
 
 
@@ -764,12 +782,27 @@ def format_session_stats(
         f"  Memory : VRAM alloc={v['torch_alloc_mib']:.1f} MiB (peak {v['torch_max_alloc_mib']:.1f}, smi delta {smi_d}) | RSS={v['process_rss_gib']:.2f} GiB",
     ]
     if session_turns:
-        mean_eff = sum(t["eff_jp_tok_s"] for t in session_turns) / len(session_turns)
         last_t = session_turns[-1]
-        lines.append(
-            f"  Session: {len(session_turns)} turn(s) | mean {mean_eff:.2f} eff jp tok/s | "
-            f"last {last_t['eff_jp_tok_s']:.2f} eff jp tok/s ({last_t['degradation']['tier']})"
+        any_tr = any(
+            t.get("used_translation") or t.get("resolved_lang_mode") == "en2ja"
+            for t in session_turns
         )
+        if any_tr:
+            mean_eff = sum(t["eff_jp_tok_s"] for t in session_turns) / len(session_turns)
+            last_is_tr = bool(last_t.get("used_translation") or last_t.get("resolved_lang_mode") == "en2ja")
+            last_val = last_t["eff_jp_tok_s"] if last_is_tr else last_t.get("tok_s", last_t["eff_jp_tok_s"])
+            last_unit = "eff jp tok/s" if last_is_tr else "tok/s"
+            lines.append(
+                f"  Session: {len(session_turns)} turn(s) | mean {mean_eff:.2f} eff jp tok/s | "
+                f"last {last_val:.2f} {last_unit} ({last_t['degradation']['tier']})"
+            )
+        else:
+            mean_tps = sum(t.get("tok_s", t["eff_jp_tok_s"]) for t in session_turns) / len(session_turns)
+            last_tps = last_t.get("tok_s", last_t["eff_jp_tok_s"])
+            lines.append(
+                f"  Session: {len(session_turns)} turn(s) | mean {mean_tps:.2f} tok/s | "
+                f"last {last_tps:.2f} tok/s ({last_t['degradation']['tier']})"
+            )
     else:
         lines.append("  Session: 0 turns completed yet")
     return "\n".join(lines)
@@ -940,7 +973,7 @@ def main(argv: list[str] | None = None):
                 + "\n"
                 + _c(
                     "90",
-                    "  Commands: /warmup [general|code|math|jp|last] · /preset [balanced|turbo50|lossless|sub1gb|auto] · "
+                    "  Commands: /preset [balanced|turbo50|lossless|sub1gb|auto] · /warmup [general|code|math|last|jp] · "
                     "/lang [direct|auto|en2ja] · /stats · /help · /quit\n"
                     "  Web UI  : run `constellmation serve` (http://127.0.0.1:7860, 0 MiB extra VRAM)",
                 )
@@ -964,24 +997,21 @@ def main(argv: list[str] | None = None):
                     if cmd == "/help":
                         print(
                             "Available commands:\n"
-                            "  /warmup [general|code|math|jp|last]          - Hot-expert RAM pre-load (~5-8s so Turn 1 starts fast)\n"
                             "  /preset [balanced|turbo50|lossless|sub1gb|auto]\n"
                             "      balanced : Recommended (Fast & accurate)\n"
                             "      turbo50  : Max speed (2-stage auto-guard)\n"
                             "      lossless : 100% bit-exact BF16\n"
                             "      sub1gb   : <1 GB GPU VRAM mode\n"
                             "      auto     : Match this PC\n"
-                            "  /lang [direct|auto|en2ja]  (alias: native)\n"
-                            "      direct   : Direct (EN/JP - No Translation) [default]\n"
-                            "      auto     : EN direct / casual JP direct / JP tech -> fast EN->JA\n"
-                            "      en2ja    : Force EN -> JA Translate\n"
-                            "  /stats                                       - Show RAM/VRAM/cache & 2-stage guard stats\n"
-                            "  /quit                                        - Save constellation and exit"
+                            "  /warmup [general|code|math|last|jp]  - Pre-load hot experts into RAM (~5-8s)\n"
+                            "  /lang [direct|auto|en2ja]            - Output mode (default: direct; optional EN->JA)\n"
+                            "  /stats                               - Show RAM/VRAM/cache & guard stats\n"
+                            "  /quit                                - Save constellation and exit"
                         )
                     elif cmd == "/warmup":
                         prof = arg or "general"
                         if prof not in ("general", "code", "math", "jp", "last"):
-                            print("Usage: /warmup [general|code|math|jp|last] (~5-8s hot-expert RAM pre-load)")
+                            print("Usage: /warmup [general|code|math|last|jp] (~5-8s hot-expert RAM pre-load)")
                         else:
                             run_warmup_with_progress(engine, prof, max_stars=args.warmup_max_stars)
                             warmup_profile = prof

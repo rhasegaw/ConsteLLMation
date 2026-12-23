@@ -1,4 +1,4 @@
-"""Minimal, Authentic Big Dipper (北斗七星) Local Web UI Server for ConsteLLMation.
+"""Minimal, Authentic Big Dipper Local Web UI Server for ConsteLLMation.
 
 100% pure Python stdlib (`http.server.ThreadingHTTPServer` + SSE streaming):
   - ZERO extra pip dependencies
@@ -477,7 +477,9 @@ class WebEngineController:
 
             telemetry = {
                 "resolved_lang_mode": resolved_lang if use_en2ja else "native",
+                "used_translation": bool(use_en2ja),
                 "preset": self.resolved_preset,
+                "tok_s": round(float(gen_res["decode_tok_s"]), 2),
                 "eff_jp_tok_s": round(float(eff_jp_tok_s), 2),
                 "eng_tok_s": round(float(gen_res["decode_tok_s"]), 2),
                 "ttft_s": round(float(ttft_s), 2),
@@ -701,10 +703,17 @@ def build_web_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Initial hardware-adaptive accelerator preset",
     )
-    p.add_argument("--lang-mode", choices=["native", "direct", "auto", "en2ja"], default=None)
+    p.add_argument(
+        "--lang-mode",
+        "--lang",
+        dest="lang_mode",
+        choices=["native", "direct", "auto", "en2ja"],
+        default=None,
+        help="Output mode: native/direct (Direct output, default), auto (optional JP tech EN->JA), en2ja (optional EN->JA)",
+    )
     p.add_argument(
         "--warmup",
-        choices=["off", "general", "code", "math", "jp", "last"],
+        choices=["off", "general", "code", "math", "last", "jp"],
         default="off",
         help="Optional startup constellation warm-up profile before opening HTTP port",
     )
