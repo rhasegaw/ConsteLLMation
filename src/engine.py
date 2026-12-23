@@ -981,16 +981,16 @@ class Qwen4HybridEngine:
         self._shared_tree_S: torch.Tensor | None = None
         self._shared_replay: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
-        # v0.5.1 Two-Stage Live Coverage Self-Defense Guard (zero GPU sync):
-        #   - Stage 1 Soft Guard (0.72 <= cov < 0.80 or tier1_per_layer < 58): disable nucleus &
-        #     leaf coalescing so full Top-8 routing is preserved, while KEEPING zero_stall=True!
-        #   - Stage 2 Hard Guard (cov < 0.72 or cold Tier-1): force synchronous SSD fallback reads
-        #     to protect reasoning/coding fidelity under severe RAM starvation.
+        # v0.5.2 Two-Stage Live Coverage Self-Defense Guard (zero GPU sync):
+        #   - Stage 1 Soft Guard (0.75 <= cov < 0.80 or tier1_per_layer < 58): disable nucleus &
+        #     leaf coalescing and raise root zero_stall_floor to 0.75 (boundary >= 0.84) while keeping leaves fast!
+        #   - Stage 2 Hard Guard (cov < 0.75 or cold Tier-1): force synchronous SSD fallback reads
+        #     to protect reasoning/coding fidelity under severe RAM starvation or topic mismatch.
         self.cov_guard_enabled: bool = True
         self._guard_soft_low: float = 0.80
-        self._guard_soft_high: float = 0.84
-        self._guard_hard_low: float = 0.72
-        self._guard_hard_high: float = 0.76
+        self._guard_soft_high: float = 0.86
+        self._guard_hard_low: float = 0.75
+        self._guard_hard_high: float = 0.79
         self._guard_min_t1_per_layer: int = 58
         self._guard_level: int = 0
         self._guard_pass_level: int = 0
@@ -1412,9 +1412,9 @@ class Qwen4HybridEngine:
     ) -> None:
         """Update fast rolling coverage EMA after a decode pass and manage Two-Stage hysteresis (0 GPU sync!).
 
-        Uses `root_cov` (committed root token coverage) to detect TRUE Stage 2 collapse danger (< 0.72),
-        and `tok_cov` (full tree coverage) for Stage 1 Soft Guard (0.72 <= cov < 0.80) so un-fetched
-        speculative draft leaves never trigger false Hard Guard USB SSD stalls!
+        Uses `root_cov` (committed root token coverage) + `tok_cov` (full tree coverage) to detect
+        TRUE Stage 2 collapse danger (< 0.75) and Stage 1 Soft Guard (0.75 <= cov < 0.80) so committed
+        root tokens never suffer ~24% routing mass loss while warm-RAM runs keep full speed.
         """
         if (not self.cov_guard_enabled) or (not self.has_aggressive_pruning):
             return
@@ -1435,15 +1435,20 @@ class Qwen4HybridEngine:
             t1_pl = ec.tier1_per_layer
             ram_tight = t1_pl < self._guard_min_t1_per_layer
 
-            # Stage 2 Hard Guard: TRUE collapse danger (rolling cov < 0.72 or severe single-pass root drop < 0.65)
+            # Stage 2 Hard Guard: TRUE collapse danger (rolling cov < 0.75 or single-pass root drop < 0.74)
             # -> forces synchronous SSD fallback reads to protect reasoning/coding fidelity!
-            if self._guard_rolling_cov < self._guard_hard_low or pass_root_cov < 0.65:
+            if self._guard_rolling_cov < self._guard_hard_low or pass_root_cov < 0.74:
                 self._guard_level = 2
                 self._guard_reason = f"hard:cov={self._guard_rolling_cov:.2f}<{self._guard_hard_low:.2f}"
             elif self._guard_level >= 2:
                 # Hysteresis recovery out of Stage 2 Hard Guard
                 if self._guard_rolling_cov >= self._guard_hard_high and pass_root_cov >= self._guard_hard_high:
-                    if (not ram_tight) and self._guard_rolling_cov >= self._guard_soft_high and pass_eff_cov >= 0.82:
+                    if (
+                        (not ram_tight)
+                        and self._guard_rolling_cov >= self._guard_soft_high
+                        and pass_root_cov >= 0.88
+                        and pass_tok_cov >= 0.84
+                    ):
                         self._guard_level = 0
                         self._guard_reason = ""
                     else:
@@ -1454,20 +1459,30 @@ class Qwen4HybridEngine:
                             else f"soft:cov={self._guard_rolling_cov:.2f}"
                         )
             elif self._guard_level == 1:
-                if (not ram_tight) and self._guard_rolling_cov >= self._guard_soft_high and pass_eff_cov >= 0.82:
+                if (
+                    (not ram_tight)
+                    and self._guard_rolling_cov >= self._guard_soft_high
+                    and pass_root_cov >= 0.88
+                    and pass_tok_cov >= 0.84
+                ):
                     self._guard_level = 0
                     self._guard_reason = ""
                 elif ram_tight:
                     self._guard_reason = f"soft:ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
                 elif self._guard_rolling_cov < self._guard_soft_low:
                     self._guard_reason = f"soft:cov={self._guard_rolling_cov:.2f}<{self._guard_soft_low:.2f}"
+                elif pass_tok_cov < 0.80:
+                    self._guard_reason = f"soft:leaf_cov={pass_tok_cov:.2f}<0.80"
             else:
                 if ram_tight:
                     self._guard_level = 1
                     self._guard_reason = f"soft:ram_t1={t1_pl}<{self._guard_min_t1_per_layer}"
-                elif self._guard_rolling_cov < self._guard_soft_low or pass_eff_cov < 0.76:
+                elif self._guard_rolling_cov < self._guard_soft_low:
                     self._guard_level = 1
                     self._guard_reason = f"soft:cov={self._guard_rolling_cov:.2f}<{self._guard_soft_low:.2f}"
+                elif pass_tok_cov < 0.80:
+                    self._guard_level = 1
+                    self._guard_reason = f"soft:leaf_cov={pass_tok_cov:.2f}<0.80"
             self._guard_active = self._guard_level >= 1
         self._guard_turn_pass_idx += 1
 

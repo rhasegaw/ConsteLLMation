@@ -1161,11 +1161,11 @@ class TwoTierCPUExpertCache:
 
             if self.zero_stall_decode:
                 if t1_is_warm:
-                    last_ssd_need = 0.85 if is_boundary else 0.72
-                    body_ssd_need = 0.78 if is_boundary else 0.55
+                    last_ssd_need = 0.85 if is_boundary else 0.78
+                    body_ssd_need = 0.80 if is_boundary else 0.72
                 else:
-                    last_ssd_need = 0.85 if is_boundary else 0.75
-                    body_ssd_need = 0.80 if is_boundary else 0.68
+                    last_ssd_need = 0.85 if is_boundary else 0.78
+                    body_ssd_need = 0.80 if is_boundary else 0.72
             else:
                 base_c = self.ssd_skip_cov
                 last_ssd_need = max(base_c, 0.85) if is_boundary else max(base_c, 0.78)
@@ -1274,11 +1274,12 @@ class TwoTierCPUExpertCache:
             self.gpu_l1_hits += l1_hits
             self.nucleus_pruned_calls += nuc_pruned
         else:
-            # Pillar 1+4 (v4) + Two-Stage Self-Defense Guard (v0.5.1):
+            # Pillar 1+4 (v4) + Two-Stage Quality-Floor Self-Defense Guard (v0.5.2):
             # - Stage 0 (off): full turbo50 speed (nucleus + leaf coalescing + zero_stall=True).
-            # - Stage 1 Soft Guard (0.72 <= cov < 0.80 or tier1_per_layer < 58): disable nucleus &
-            #   leaf coalescing so full Top-8 routing is preserved, while KEEPING zero_stall=True!
-            # - Stage 2 Hard Guard (cov < 0.72 or cold cache): disable zero_stall to force
+            # - Stage 1 Soft Guard (0.75 <= cov < 0.80 or tier1_per_layer < 58): disable nucleus &
+            #   leaf coalescing, raise root zero_stall_floor to >= 0.75 (boundary L0..2 / L37..39 >= 0.84),
+            #   and keep speculative leaves fast while preventing catastrophic routing drops!
+            # - Stage 2 Hard Guard (cov < 0.75 or cold cache): disable zero_stall to force
             #   synchronous SSD fallback reads and prevent reasoning/coding collapse.
             guard_lvl = self._guard_level
             eff_zero_stall = False if guard_lvl >= 2 else self.zero_stall_decode
@@ -1377,27 +1378,30 @@ class TwoTierCPUExpertCache:
 
             cov_thresh = eff_cov_thresh
             if eff_zero_stall and t1_is_warm:
-                # Pillar 1 (v4) + v0.5.1 Two-Stage Guard:
-                # - Root (t=0): prefer zero-decode (GPU L1 + Tier-1); pull cheap Tier-2 RAM up to 0.82;
-                #   only block synchronously on USB SSD if in-RAM coverage drops below emergency floor
-                #   (zero_stall_floor, e.g. 0.55 interior / 0.72 boundary) — avoiding routine SSD stalls!
-                # - Stage 2 Hard Guard disables eff_zero_stall completely if rolling coverage collapses (<0.72).
-                # - Speculative draft leaves (t>=1): NEVER stall the pass on USB SSD (unless <0.05!)
-                #   and pull Tier-2 RAM only if zero-decode coverage drops below 0.15!
-                # Under Stage 1 Soft Guard on tight RAM (tier1_per_layer < 58), raise root-only floor
-                # to 0.65 so tight-RAM Japanese/coding stays glitch-free while leaves stay zero-stall!
-                base_root_floor = max(self.zero_stall_floor, 0.65) if (guard_lvl >= 1 and self.tier1_per_layer < 58) else self.zero_stall_floor
+                # Pillar 1 (v4) + v0.5.2 Two-Stage Quality-Floor Guard:
+                # - Stage 0 (warm RAM, cov >= 0.80): full zero-stall speed (root floor = zero_stall_floor,
+                #   boundary L0..2 / L37..39 protected at >= 0.84; leaves stay zero-stall at 0.05).
+                # - Stage 1 Soft Guard (guard_lvl == 1): raise committed root-token floor to >= 0.75
+                #   (boundary L0..2 / L37..39 >= 0.84) so committed root tokens NEVER suffer ~24% routing
+                #   mass loss, while pulling cheap Tier-2 RAM and guarding leaves against severe drops.
+                # - Stage 2 Hard Guard (guard_lvl >= 2): disables eff_zero_stall completely when rolling_cov < 0.75.
+                base_root_floor = max(self.zero_stall_floor, 0.75) if guard_lvl >= 1 else self.zero_stall_floor
                 root_floor = max(base_root_floor, 0.84) if is_boundary else base_root_floor
                 root_t2_thresh = max(cov_thresh, 0.86 if is_boundary else 0.82)
-                leaf_t2_thresh = min(cov_thresh, 0.30)
-                root_ssd_thresh = root_floor if is_boundary else min(cov_thresh, base_root_floor)
-                leaf_ssd_thresh = 0.05
+                leaf_t2_thresh = min(
+                    cov_thresh,
+                    (0.82 if is_boundary else 0.75) if guard_lvl >= 1 else (0.75 if is_boundary else 0.65),
+                )
+                root_ssd_thresh = root_floor if is_boundary else (
+                    max(min(cov_thresh, base_root_floor), 0.75) if guard_lvl >= 1 else min(cov_thresh, base_root_floor)
+                )
+                leaf_ssd_thresh = (0.75 if is_boundary else 0.65) if guard_lvl >= 1 else (0.70 if is_boundary else 0.60)
             else:
                 root_bnd = max(cov_thresh, 0.85) if is_boundary else cov_thresh
                 root_t2_thresh = root_bnd
-                leaf_t2_thresh = min(cov_thresh, 0.55)
+                leaf_t2_thresh = min(cov_thresh, (0.82 if is_boundary else 0.75) if guard_lvl >= 2 else 0.55)
                 root_ssd_thresh = root_bnd
-                leaf_ssd_thresh = min(cov_thresh, 0.45)
+                leaf_ssd_thresh = min(cov_thresh, (0.78 if is_boundary else 0.68) if guard_lvl >= 2 else 0.45)
 
             forced_fetch: set[int] = set()
             # Fast-path: if ALL cand_eids are already in Tier-1, skip the forced_fetch scan completely!

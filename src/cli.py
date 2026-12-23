@@ -1,11 +1,11 @@
-"""Interactive CLI & Single-Prompt Runner for ConsteLLMation (v0.5.1 Unquantized BF16 Engine).
+"""Interactive CLI & Single-Prompt Runner for ConsteLLMation (v0.5.2 Unquantized BF16 Engine).
 
 Hardware-Adaptive Pure Accelerator Presets (`--preset`):
   - `auto`     : Match this PC (`lossless` on >=56 GiB RAM, `sub1gb` on <6.5 GiB VRAM,
                  `balanced` on 8 GB VRAM / 32 GB RAM rigs with hint for `turbo50`).
   - `balanced` : Recommended (Fast & accurate: exact-512 Top-8 + safe `--ssd-skip-cov 0.75`).
-  - `turbo50`  : Max speed with Two-Stage Auto-Guard (`resident` + GPU L1 + Split-CG MTP +
-                 zero-stall floor 0.75 + Stage 1 Soft / Stage 2 Hard self-defense guard, `m=512`).
+  - `turbo50`  : Max speed with Two-Stage Quality-Floor Auto-Guard (`resident` + GPU L1 + Split-CG MTP +
+                 Stage 1 Soft root floor 0.75 / boundary >= 0.84, Stage 2 Hard guard at cov < 0.75, `m=512`).
   - `lossless` : 100% bit-exact BF16 (`cov=1.0`, `max_k=8`, `m=512`, `lang=native`, `zero_stall=False`).
   - `sub1gb`   : Strict `< 1,024 MiB` `nvidia-smi` VRAM layer-streaming mode + safe balanced acceleration.
 
@@ -87,16 +87,36 @@ def parse_tree_k(val: str | int) -> int | str:
     return int(s)
 
 
+def classify_degradation_tier(drop_pct: float, is_exact: bool = False) -> str:
+    """Calibrate quality badge strictly on routing mass drop (`1 - cov`; lossless always EXACT).
+
+      - lossless (drop == 0.0%) -> EXACT
+      - drop <= 12.0%           -> NEAR-LOSSLESS
+      - 12.0% < drop <= 17.0%   -> MILD
+      - 17.0% < drop <= 22.0%   -> MODERATE
+      - drop > 22.0%            -> HIGH (red warning)
+    """
+    if is_exact or drop_pct <= 0.0:
+        return "EXACT"
+    d = round(float(drop_pct), 1)
+    if d > 22.0:
+        return "HIGH"
+    if d > 17.0:
+        return "MODERATE"
+    if d > 12.0:
+        return "MILD"
+    return "NEAR-LOSSLESS"
+
+
 def compute_degradation_telemetry(
     engine: Qwen4HybridEngine,
     gen_res: dict[str, Any],
 ) -> dict[str, Any]:
-    """Zero-overhead speed/degradation calibration grounded in the 36-task v4 benchmark & Exp 1 ROC-AUC.
+    """Zero-overhead speed/degradation calibration strictly grounded in routing mass drop (`1 - cov`).
 
     Uses ONLY scalar metrics already computed during decode (0 extra GPU ops, 0 extra CUDA syncs):
-      - `drop_pct`  : 1 - mean_token_cov (exact Top-8 router probability mass dropped; 0.0% in lossless)
-      - `risk_pct`  : drop_rate * P(logit_margin < 1.5) (low-margin-under-drop argmax flip risk;
-                      Exp 1 showed output logit margin achieves ROC-AUC 0.88-0.91 for token flips)
+      - `drop_pct`  : 1 - mean_cov (Top-8 router probability mass dropped; 0.0% in lossless)
+      - `risk_pct`  : drop_rate * P(logit_margin < 1.5) (low-margin-under-drop argmax flip risk)
       - `tier`      : Calibrated quality tier (`EXACT`, `NEAR-LOSSLESS`, `MILD`, `MODERATE`, `HIGH`)
     """
     is_exact = (
@@ -135,7 +155,7 @@ def compute_degradation_telemetry(
     else:
         mean_cov = mean_tok_cov
     drop_rate = max(0.0, min(1.0, 1.0 - mean_cov))
-    drop_pct = drop_rate * 100.0
+    drop_pct = round(drop_rate * 100.0, 1)
     risk_pct = drop_rate * low_m15 * 100.0
     sparse_m = engine.neuron_top_m < 512
     is_aggressive = bool(
@@ -148,21 +168,19 @@ def compute_degradation_telemetry(
 
     if sparse_m and engine.neuron_top_m <= 192:
         tier, est_kl, hint = "HIGH", ">0.40", " -> m<512"
-    elif (drop_pct > 30.0) or (
-        drop_pct >= 25.0 and (risk_pct >= 5.0 or (mean_margin > 0.0 and mean_margin < 6.0))
-    ):
-        tier, est_kl, hint = "HIGH", ">0.45", high_hint
-    elif drop_pct >= 24.0 or (drop_pct >= 20.0 and risk_pct >= 6.0) or sparse_m:
-        tier, est_kl, hint = "MODERATE", "~0.25", ""
-    elif drop_pct >= 16.0:
-        tier, est_kl, hint = "MILD", "~0.14", ""
+    elif drop_pct > 22.0:
+        tier, est_kl, hint = "HIGH", ">0.35", high_hint
+    elif drop_pct > 17.0 or sparse_m:
+        tier, est_kl, hint = "MODERATE", "~0.22", ""
+    elif drop_pct > 12.0:
+        tier, est_kl, hint = "MILD", "~0.12", ""
     else:
-        tier, est_kl, hint = "NEAR-LOSSLESS", "~0.08", ""
+        tier, est_kl, hint = "NEAR-LOSSLESS", "~0.06", ""
 
     return {
         "is_exact": False,
         "tier": tier,
-        "drop_pct": round(drop_pct, 1),
+        "drop_pct": drop_pct,
         "risk_pct": round(risk_pct, 2),
         "mean_margin": round(mean_margin, 2),
         "low_margin_pct": round(low_m15 * 100.0, 1),
@@ -189,9 +207,14 @@ def _live_title_update(
         deg = "0.0% EXACT"
     else:
         ec = engine.expert_cache
-        cov = (ec.total_cov_sum / ec.total_cov_tokens) if ec.total_cov_tokens > 0 else 1.0
-        drop_pct = max(0.0, (1.0 - cov) * 100.0)
-        tier = "HIGH" if drop_pct > 30.0 else ("MOD" if drop_pct >= 24.0 else ("MILD" if drop_pct >= 16.0 else "NEAR-LOSSLESS"))
+        tok_cov = (ec.total_cov_sum / ec.total_cov_tokens) if ec.total_cov_tokens > 0 else 1.0
+        if engine.zero_stall_decode and ec.total_root_cov_tokens > 0:
+            root_cov = ec.total_root_cov_sum / ec.total_root_cov_tokens
+            cov = 0.65 * root_cov + 0.35 * tok_cov
+        else:
+            cov = tok_cov
+        drop_pct = round(max(0.0, (1.0 - cov) * 100.0), 1)
+        tier = classify_degradation_tier(drop_pct, is_exact=False)
         deg = f"drop {drop_pct:.1f}% ({tier})"
     try:
         sys.stderr.write(f"\033]0;ConsteLLMation | {tps:.1f} tok/s | {deg}\007")
@@ -216,7 +239,7 @@ def format_dipper_banner(subtitle: str = "Qwen4-35B-A3B · Raw BF16 · Zero Quan
     d = _c("90", "-")
     v = _c("90", "|")
     bs = _c("90", "\\")
-    line1 = f"  {s}{d}{d}{s}{d}{d}{s}{d}{d}{s}      {s}   {_c('1;97', 'ConsteLLMation')} {_c('96', 'v0.5.1')}  {_c('90', '[Raw BF16 · 0-Quant]')}"
+    line1 = f"  {s}{d}{d}{s}{d}{d}{s}{d}{d}{s}      {s}   {_c('1;97', 'ConsteLLMation')} {_c('96', 'v0.5.2')}  {_c('90', '[Raw BF16 · 0-Quant]')}"
     line2 = f"             {bs}    {v}   {_c('37', subtitle)}"
     line3 = f"              {s}{d}{d}{d}{s}"
     return "\n".join([line1, line2, line3])
@@ -511,11 +534,11 @@ def resolve_preset(
             "neuron_top_m": 512,
             "ssd_skip_cov": 0.78,
             "zero_stall_decode": True,
-            "zero_stall_floor": 0.50,
-            "nucleus_p": 0.92,
-            "min_k": 6,
-            "max_k": 7,
-            "batch_coalesce_cov": 0.78,
+            "zero_stall_floor": 0.75,
+            "nucleus_p": 0.95,
+            "min_k": 7,
+            "max_k": 8,
+            "batch_coalesce_cov": 0.86,
             "batch_coalesce_root_cov": 1.0,
             "gpu_l1_slots": "auto",
             "gpu_mtp_slots": "auto",
@@ -549,7 +572,7 @@ def resolve_preset(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="constellmation",
-        description="ConsteLLMation v0.5.1 — Zero-Quantization Raw-BF16 Pure Accelerator for Qwen4-35B-A3B (use `serve` for local Web UI)",
+        description="ConsteLLMation v0.5.2 — Zero-Quantization Raw-BF16 Pure Accelerator for Qwen4-35B-A3B (use `serve` for local Web UI)",
     )
     p.add_argument("--prompt", type=str, default=None, help="Single prompt to run")
     p.add_argument("--interactive", action="store_true", help="Interactive chat REPL")

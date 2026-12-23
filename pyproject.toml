@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "constellmation"
-version = "0.5.1"
+version = "0.5.2"
 description = "Hardware-adaptive zero-quantization raw-BF16 pure accelerator for fine-grained MoE LLMs (Qwen4-35B-A3B) on consumer GPUs"
 readme = "README.md"
 license = "Apache-2.0"

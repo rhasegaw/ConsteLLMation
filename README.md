@@ -8,9 +8,9 @@
 
 **English** | [日本語 (Japanese Overview)](#japanese-overview)
 
-> **ConsteLLMation v0.5.1** runs **105.8 GiB raw unquantized BF16 `Qwen4-35B-A3B`** (40 layers × 256 experts/layer, Top-8 active, 38.2 GiB N-gram PLE tables) on a single **8 GB VRAM consumer GPU + 32 GB RAM + USB SSD** — with **zero weight quantization (0 bits dropped)**, **12/12 bit-exact lossless speculative equivalence**, a **strict `< 1,024 MiB` `nvidia-smi` VRAM mode (`sub1gb`)**, live calibrated degradation telemetry, and a **0 MiB extra VRAM** local Big Dipper (北斗七星) Web UI.
+> **ConsteLLMation v0.5.2** runs **105.8 GiB raw unquantized BF16 `Qwen4-35B-A3B`** (40 layers × 256 experts/layer, Top-8 active, 38.2 GiB N-gram PLE tables) on a single **8 GB VRAM consumer GPU + 32 GB RAM + USB SSD** — with **zero weight quantization (0 bits dropped)**, **12/12 bit-exact lossless speculative equivalence**, a **strict `< 1,024 MiB` `nvidia-smi` VRAM mode (`sub1gb`)**, live calibrated degradation telemetry, and a **0 MiB extra VRAM** local Big Dipper (北斗七星) Web UI.
 >
-> *What's new in v0.5.1:* Two-Stage Auto-Guard for `turbo50` (Soft Guard keeps non-blocking `zero_stall` while Hard Guard prevents RAM-starvation collapse), full-capacity (~87%) Tier-1 pre-warming, silent startup CUDA Graph pre-capture + fast non-lossless prefill, `Direct` (`native`) default output with lazy-loaded EN→JA and casual-JP-safe `auto` routing, calibrated creative-writing telemetry, and clean warning-free CLI/Web UI labels.
+> *What's new in v0.5.2:* Hardened quality floor for `turbo50` (Stage-1 Soft Guard raises committed root-token floor to `0.75` with boundary L0..2 / L37..39 at `≥ 0.84` and Stage-2 Hard Guard engages at `cov < 0.75` to eliminate code/CJK corruption under domain mismatch while preserving warm-RAM 38–63 tok/s speeds), honest routing-drop badge calibration (`EXACT` / `≤12% NEAR-LOSSLESS` / `12–17% MILD` / `17–22% MODERATE` / `>22% HIGH` red warning), and explicit target hardware requirements for benchmark testers.
 
 ---
 
@@ -107,7 +107,9 @@ We report our negative research findings transparently from Experiments 1–4 so
 ## First-Time Quickstart
 
 ### 1. Requirements & Installation
-- **OS / Compiler:** Windows 10/11 (x64, AVX2 CPU) with MSVC 2022 Build Tools (auto-compiles `csrc/bf16_moe_cpu.cpp` on first run via `scripts/build_cpu_kernel.py`).
+- **GPU (Required):** **NVIDIA RTX 30 / 40 / 50-series** (CUDA with native BF16 support, **Compute Capability ≥ 8.0**). Older NVIDIA GPUs (**GTX 10-series / RTX 20-series** lack native BF16), **AMD ROCm**, and **Apple Silicon / Mac Unified Memory** are **NOT supported**.
+- **CPU (Required):** **x86-64** with **AVX2 + FMA**.
+- **OS & Compiler:** Verified on **Windows 10/11 + MSVC 2022 Build Tools** (auto-compiles `csrc/bf16_moe_cpu.cpp` on first run via `scripts/build_cpu_kernel.py`). The Linux GCC/Clang build wrapper is **not yet tested**.
 - **Python:** 3.10–3.12 with PyTorch CUDA (`torch>=2.6`), `transformers>=5.0`, `numpy`, `psutil`, `zstandard`, `ctranslate2`, `sentencepiece`.
 - **Model (Read-Only):** Raw BF16 `Qwen4-35B-A3B` checkpoint stored locally (e.g., `/path/to/Qwen4-35B-A3B`; never modified). Pass `--pack-dir /path/to/Qwen4-35B-A3B-packed` and `--translator-dir /path/to/fugumt-en-ja-ct2-int8` if using custom locations.
 
@@ -201,7 +203,11 @@ At the same time, the core zero-quantization acceleration primitives are **model
    - **64 GB+ RAM (`--preset auto -> lossless`):** Hot constellations fit completely in Tier-1 `Lut4` RAM, eliminating USB SSD stalls even in 100% bit-exact `lossless` mode.
    - **16 GB VRAM GPU:** GPU L1 expands from `240 -> 640+` stars (absorbing `~80%+` of active expert calls at `272+ GB/s` VRAM bandwidth), dropping pass latency to `~65–72 ms` and pushing pure greenfield raw-BF16 `exact-512` past **70–85+ eff jp tok/s**.
 4. **Translator Trade-Off (`en2ja` vs `native`):** `fugumt-en-ja` (CPU INT8, `0 MiB` VRAM) preserves fenced code, inline code, and LaTeX `100%` verbatim with `0` placeholder leaks, but occasionally translates CS idioms literally (e.g., `"Working Tree"` → `"作業木"`). Pass `--lang-mode native` whenever spotless Japanese literary/technical prose matters more than 2× throughput.
-5. **Platform Scope, Issues & Maintenance Policy:** This release has been verified on **Windows 11 + NVIDIA RTX 5060 (8 GB VRAM) + 32 GB DDR5 RAM + USB SSD** using MSVC 2022 Build Tools for the x86-64 AVX2 `Lut4` kernel (`csrc/bf16_moe_cpu.cpp`). Porting the build wrapper to GCC/Clang on Linux (`-mavx2 -O3 -ffast-math`) is straightforward. **Benchmark reports on other GPUs/RAM tiers and bug reports in GitHub Issues are warmly welcome!** Because ConsteLLMation is a personal research prototype, active PR review and ongoing maintenance are not supported — please feel free to fork and modify freely under the Apache 2.0 license.
+5. **Target Hardware, Platform Scope & Maintenance Policy:**
+   - **GPU:** Requires **NVIDIA RTX 30 / 40 / 50-series** (CUDA + native BF16, **Compute Capability ≥ 8.0**). GTX 10-series and RTX 20-series GPUs lack native BF16; **AMD ROCm** and **Apple Silicon / Mac Unified Memory** are **not supported**.
+   - **CPU:** Requires **x86-64 with AVX2 + FMA** for the bit-exact `Lut4` CPU MoE kernel (`csrc/bf16_moe_cpu.cpp`).
+   - **OS:** Verified on **Windows 10/11 + MSVC 2022** (tested on NVIDIA RTX 5060 8 GB VRAM + 32 GB DDR5 RAM + USB SSD). The Linux GCC/Clang build wrapper (`-mavx2 -mfma -O3`) is **not yet tested**.
+   - **Benchmark reports on other supported GPUs/RAM tiers and bug reports in GitHub Issues are warmly welcome!** Because ConsteLLMation is a personal research prototype, active PR review and ongoing maintenance are not supported — please feel free to fork and modify freely under the Apache 2.0 license.
 
 ---
 
@@ -227,7 +233,7 @@ ConsteLLMation is released under the **Apache License 2.0** (see [`LICENSE`](LIC
   author  = {Rhasegaw},
   title   = {ConsteLLMation: Zero-Quantization Raw-BF16 Pure Accelerator for Fine-Grained MoE LLMs},
   year    = {2026},
-  version = {0.5.1},
+  version = {0.5.2},
   url     = {https://github.com/Rhasegaw/ConsteLLMation},
   license = {Apache-2.0}
 }

@@ -38,6 +38,7 @@ from src.cli import (
     IncrementalTokenDecoder,
     apply_live_preset,
     apply_preset_overrides,
+    classify_degradation_tier,
     compute_degradation_telemetry,
     parse_tree_k,
 )
@@ -162,7 +163,7 @@ class WebEngineController:
         )
         return {
             "name": "ConsteLLMation",
-            "version": "0.5.1",
+            "version": "0.5.2",
             "model": "Qwen4-35B-A3B (Raw BF16 · Zero Quantization)",
             "state": self.state,
             "preset": {
@@ -391,14 +392,22 @@ class WebEngineController:
                     live_last = now
                     dt = max(1e-3, now - live_t0)
                     ec = self.engine.expert_cache
-                    cov = (ec.total_cov_sum / ec.total_cov_tokens) if ec.total_cov_tokens > 0 else 1.0
+                    tok_cov = (ec.total_cov_sum / ec.total_cov_tokens) if ec.total_cov_tokens > 0 else 1.0
+                    if self.engine.zero_stall_decode and ec.total_root_cov_tokens > 0:
+                        root_cov = ec.total_root_cov_sum / ec.total_root_cov_tokens
+                        cov = 0.65 * root_cov + 0.35 * tok_cov
+                    else:
+                        cov = tok_cov
+                    drop_pct = 0.0 if is_exact else round(max(0.0, (1.0 - cov) * 100.0), 1)
+                    tier = classify_degradation_tier(drop_pct, is_exact=is_exact)
                     g = self.engine.get_guard_stats()
                     emit(
                         "progress",
                         {
                             "tok_s": round(live_toks / dt, 1),
                             "tokens": int(live_toks),
-                            "drop_pct": 0.0 if is_exact else round(max(0.0, (1.0 - cov) * 100.0), 1),
+                            "drop_pct": drop_pct,
+                            "tier": tier,
                             "guard_active": bool(g.get("active", False)),
                             "is_exact": is_exact,
                         },
@@ -501,6 +510,7 @@ class WebEngineController:
                     "ram_hit_rate": round(float(cache["ram_hit_rate"]), 4),
                     "ssd_miss_rate": round(float(cache["ssd_miss_rate"]), 4),
                     "mean_token_cov": round(float(cache.get("mean_token_cov", 1.0)), 4),
+                    "mean_root_cov": round(float(cache.get("mean_root_cov", 1.0)), 4),
                 },
                 "translation_tail_s": round(float(tr_stats["translator_tail_wait_s"]), 3) if tr_stats else 0.0,
             }

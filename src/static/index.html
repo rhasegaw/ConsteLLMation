@@ -654,7 +654,7 @@
         </svg>
       </div>
       <div class="brand-text">
-        <h1>ConsteLLMation <span class="brand-tag">v0.5.1 · Raw BF16 · 0-Quant</span></h1>
+        <h1>ConsteLLMation <span class="brand-tag">v0.5.2 · Raw BF16 · 0-Quant</span></h1>
         <div class="brand-sub" id="brandSub">Qwen4-35B-A3B · 0 MiB extra Web UI VRAM</div>
       </div>
     </div>
@@ -1174,6 +1174,9 @@
       tier === "MILD" ? "badge-mild" :
       tier === "MODERATE" ? "badge-mod" : "badge-high";
     const badgeLabel = deg.is_exact ? "0.0% EXACT" : `${tier} · drop ${deg.drop_pct}%`;
+    const badgeTitle = tier === "HIGH"
+      ? ' title="High routing mass drop (>22%) — consider Balanced or Lossless preset"'
+      : "";
 
     const g = t.guard || {};
     const guardOn = (g.engaged_passes || 0) > 0;
@@ -1205,7 +1208,7 @@
       speedHtml,
       `<span class="tel-item">TTFT <b>${t.ttft_s.toFixed(2)}s</b></span>`,
       `<span class="tel-item">τ <b>${t.mean_tau.toFixed(2)}</b></span>`,
-      `<span class="badge ${badgeCls}">${escHtml(badgeLabel)}</span>`,
+      `<span class="badge ${badgeCls}"${badgeTitle}>${escHtml(badgeLabel)}</span>`,
       guardHtml,
       `<span class="tel-item">VRAM <b>${vramStr}</b></span>`,
       `<span class="tel-item">RAM T1 <b>${t1Pct}%</b>${l1Part}</span>`,
@@ -1273,7 +1276,8 @@
           const mode = d.guard_active ? "streaming-guarded" : (d.is_exact ? "streaming-exact" : "streaming");
           updateDipper(mode, 1);
           const gStr = d.guard_active ? " · guard=ON" : "";
-          liveHint.textContent = `${d.tok_s} tok/s · drop ${d.drop_pct}%${gStr}`;
+          const tStr = d.tier ? ` (${d.tier})` : "";
+          liveHint.textContent = `${d.tok_s} tok/s · drop ${d.drop_pct}%${tStr}${gStr}`;
         },
         done: (d) => {
           bubble.innerHTML = renderMarkdown(d.output_text || rawText);

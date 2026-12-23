@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import warnings
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 
 class _DropNoisyThirdPartyFilter(logging.Filter):
